@@ -100,7 +100,7 @@ final class LLMPerformanceTests: XCTestCase {
         XCTAssertTrue(token.isCancelled)
 
         await fulfillment(of: [finished], timeout: 1)
-        let steps = await worker.value
+        let steps = try await worker.value
         XCTAssertLessThan(steps, 1_000, "loop should stop within a few iterations after cancellation")
     }
 
@@ -109,7 +109,7 @@ final class LLMPerformanceTests: XCTestCase {
         let started = expectation(description: "started")
         let task = Task.detached { () -> Bool in
             do {
-                try await withTaskCancellationHandler {
+                _ = try await withTaskCancellationHandler {
                     try await LLMInferenceQueue.run {
                         var first = true
                         try LLMCancellableLoop.run(iterations: 100_000, token: token, checkTaskCancellation: false) { _ in
