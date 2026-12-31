@@ -436,7 +436,7 @@ struct TranscriptDetailView: View {
             if hasAudio {
                 AudioPlayerHeaderView(
                     playback: playback,
-                    seed: record.id.uuidString,
+                    audioURL: transcriptStore.audioURL(for: record),
                     fallbackDuration: record.duration,
                     rates: rates
                 )
@@ -1333,45 +1333,6 @@ private struct DetailOrganizationSheet: View {
     }
 }
 
-// MARK: - Interactive Waveform / Progress Scrubber Slot
-
-/// Restrained scrubber placeholder slot. Ready to be swapped for Engineer 1's RealAudioWaveformView on merge.
-private struct AudioWaveformScrubber: View {
-    let bars: [CGFloat]
-    let progress: Double
-    let onSeek: (Double) -> Void
-
-    var body: some View {
-        GeometryReader { geo in
-            Canvas { context, size in
-                let samples = bars
-                let count = samples.count
-                let gap: CGFloat = 2
-                let barWidth = max(2, (size.width - gap * CGFloat(count - 1)) / CGFloat(count))
-                let midY = size.height / 2
-
-                for (idx, amp) in samples.enumerated() {
-                    let frac = Double(idx) / Double(max(1, count - 1))
-                    let barHeight = max(3, amp * size.height)
-                    let x = CGFloat(idx) * (barWidth + gap)
-                    let rect = CGRect(x: x, y: midY - barHeight / 2, width: barWidth, height: barHeight)
-                    let path = Path(roundedRect: rect, cornerRadius: barWidth / 2)
-                    let color = frac <= progress ? TSTheme.inkPrimary : TSTheme.inkTertiary.opacity(0.28)
-                    context.fill(path, with: .color(color))
-                }
-            }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        let frac = min(1, max(0, value.location.x / max(1, geo.size.width)))
-                        onSeek(frac)
-                    }
-            )
-        }
-    }
-}
-
 // MARK: - Export Format Sheet
 
 private struct ExportFormatSheet: View {
@@ -1489,28 +1450,16 @@ private struct ActivityShareSheet: UIViewControllerRepresentable {
 
 private struct AudioPlayerHeaderView: View {
     let playback: AudioPlaybackService
-    let seed: String
+    let audioURL: URL?
     let fallbackDuration: Double
     let rates: [Float]
 
-    private static func makeBars(seed: String) -> [CGFloat] {
-        var hash: UInt64 = 1469598103934665603
-        for byte in seed.utf8 {
-            hash ^= UInt64(byte)
-            hash &*= 1099511628211
-        }
-        return (0..<64).map { idx in
-            hash ^= UInt64(idx + 17) &* 0x9E3779B97F4A7C15
-            hash = (hash << 13) ^ (hash >> 7)
-            let normalized = Double(hash % 1000) / 1000.0
-            return CGFloat(0.18 + normalized * 0.72)
-        }
-    }
+    /// Real amplitude samples extracted from the recording. Empty until loaded
+    /// (or when the file is missing), in which case RealAudioWaveformView draws a flat line.
+    @State private var waveformSamples: [Float] = []
 
     var body: some View {
         let effectiveDuration = max(1, playback.duration > 0 ? playback.duration : fallbackDuration)
-        let progress = min(1, max(0, playback.currentTime / effectiveDuration))
-
         VStack(spacing: 8) {
             HStack(spacing: 12) {
                 Button {
@@ -1530,14 +1479,15 @@ private struct AudioPlayerHeaderView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(playback.isPlaying ? "暂停播放" : "开始播放")
 
-                AudioWaveformScrubber(
-                    bars: Self.makeBars(seed: seed),
-                    progress: progress,
-                    onSeek: { fraction in
-                        playback.seek(to: fraction * effectiveDuration, autoPlay: playback.isPlaying)
-                    }
+                RealAudioWaveformView(
+                    samples: waveformSamples,
+                    currentTime: playback.currentTime,
+                    duration: effectiveDuration,
+                    onSeek: { time in
+                        playback.seek(to: min(effectiveDuration, max(0, time)), autoPlay: playback.isPlaying)
+                    },
+                    compact: true
                 )
-                .frame(height: 28)
 
                 Menu {
                     ForEach(rates, id: \.self) { rate in
@@ -1587,6 +1537,15 @@ private struct AudioPlayerHeaderView: View {
         .padding(.horizontal, 20)
         .padding(.vertical, 10)
         .background(TSTheme.surface)
+        .task(id: audioURL) {
+            guard let audioURL else {
+                waveformSamples = []
+                return
+            }
+            let samples = await AudioWaveformExtractor.waveform(for: audioURL)
+            guard !Task.isCancelled else { return }
+            waveformSamples = samples
+        }
     }
 }
 
