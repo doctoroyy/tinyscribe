@@ -48,6 +48,13 @@ struct TranscriptDetailView: View {
     @State private var renamingSpeakerID: String?
     @State private var renamingSpeakerName = ""
 
+    // Cached, derived presentation data. Rebuilt only when record changes, never on playback ticks.
+    @State private var audioAvailable = false
+    @State private var speakerColorMap: [String: Color] = [:]
+    @State private var fallbackParagraphs: [String] = []
+    @State private var correctedParagraphs: [String] = []
+    @State private var originalParagraphs: [String] = []
+
     private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
     init(
@@ -71,6 +78,7 @@ struct TranscriptDetailView: View {
         self._selectedSection = State(initialValue: record.hasSummary ? .summary : .transcript)
         self._selectedMode = State(initialValue: record.correctionMode ?? modelManager.defaultCorrectionMode)
         self._selectedCustomPromptID = State(initialValue: modelManager.selectedCustomPromptID)
+        self._audioAvailable = State(initialValue: transcriptStore.audioURL(for: record) != nil)
     }
 
     private var activeCustomPrompt: CustomPrompt? {
@@ -83,7 +91,23 @@ struct TranscriptDetailView: View {
     }
 
     private var hasAudio: Bool {
-        transcriptStore.audioURL(for: record) != nil
+        audioAvailable
+    }
+
+    /// Recomputes cached derived data from the current record (speaker colors, paragraph splits, timeline).
+    private func rebuildDerivedData() {
+        var colors: [String: Color] = [:]
+        var order = 0
+        for segment in record.segments {
+            guard let id = segment.speakerID, colors[id] == nil else { continue }
+            colors[id] = TSTheme.speakerPalette[order % TSTheme.speakerPalette.count]
+            order += 1
+        }
+        speakerColorMap = colors
+        playback.setSegments(record.segments)
+        fallbackParagraphs = TranscriptParagraphSplitter.split(record.correctedText ?? record.fullText)
+        correctedParagraphs = TranscriptParagraphSplitter.split(record.correctedText ?? "")
+        originalParagraphs = TranscriptParagraphSplitter.split(record.fullText)
     }
 
     var body: some View {
@@ -95,7 +119,12 @@ struct TranscriptDetailView: View {
             } else {
                 VStack(spacing: 0) {
                     if hasAudio {
-                        stickyWaveformPlayer
+                        AudioPlayerHeaderView(
+                            playback: playback,
+                            seed: record.id.uuidString,
+                            fallbackDuration: record.duration,
+                            rates: rates
+                        )
                             .padding(.horizontal, 16)
                             .padding(.top, 8)
                             .padding(.bottom, 10)
@@ -106,7 +135,7 @@ struct TranscriptDetailView: View {
                         .padding(.bottom, 10)
 
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
+                        LazyVStack(alignment: .leading, spacing: 14) {
                             headerMetaBar
 
                             switch selectedSection {
@@ -232,9 +261,16 @@ struct TranscriptDetailView: View {
             Text(correctionError ?? "")
         }
         .onAppear {
-            if let url = transcriptStore.audioURL(for: record) {
+            let url = transcriptStore.audioURL(for: record)
+            audioAvailable = url != nil
+            rebuildDerivedData()
+            if let url {
                 playback.load(url: url)
             }
+        }
+        .onChange(of: record) { _, _ in
+            audioAvailable = transcriptStore.audioURL(for: record) != nil
+            rebuildDerivedData()
         }
         .onDisappear {
             correctionTask?.cancel()
@@ -243,88 +279,6 @@ struct TranscriptDetailView: View {
             isDiarizing = false
             playback.stop()
         }
-    }
-
-    // MARK: - Sticky Visual Waveform Player
-
-    private var stickyWaveformPlayer: some View {
-        let effectiveDuration = max(1, playback.duration > 0 ? playback.duration : record.duration)
-        let progress = min(1, max(0, playback.currentTime / effectiveDuration))
-
-        return VStack(spacing: 10) {
-            AudioWaveformScrubber(
-                seed: record.id.uuidString,
-                progress: progress,
-                onSeek: { fraction in
-                    playback.seek(to: fraction * effectiveDuration, autoPlay: playback.isPlaying)
-                }
-            )
-            .frame(height: 36)
-
-            HStack(spacing: 14) {
-                Text(TranscriptExporter.formatClock(playback.currentTime))
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(TSTheme.inkSecondary)
-                    .frame(width: 44, alignment: .leading)
-
-                Spacer()
-
-                Button {
-                    TSHaptics.impact(.light)
-                    playback.seek(to: max(0, playback.currentTime - 15), autoPlay: playback.isPlaying)
-                } label: {
-                    Image(systemName: "gobackward.15")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(TSTheme.inkPrimary)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    TSHaptics.impact(.light)
-                    playback.togglePlayPause()
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(TSTheme.aiGradient)
-                            .frame(width: 40, height: 40)
-                            .shadow(color: TSTheme.aiIndigo.opacity(0.30), radius: 8, x: 0, y: 3)
-                        Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundStyle(.white)
-                            .offset(x: playback.isPlaying ? 0 : 1)
-                    }
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    TSHaptics.impact(.light)
-                    playback.seek(to: min(effectiveDuration, playback.currentTime + 15), autoPlay: playback.isPlaying)
-                } label: {
-                    Image(systemName: "goforward.15")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(TSTheme.inkPrimary)
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                Menu {
-                    ForEach(rates, id: \.self) { rate in
-                        Button("\(String(format: "%.2gx", rate))") {
-                            playback.playbackRate = rate
-                        }
-                    }
-                } label: {
-                    Text("\(String(format: "%.2gx", playback.playbackRate))")
-                        .font(.caption2.weight(.bold).monospacedDigit())
-                        .foregroundStyle(TSTheme.aiIndigo)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(TSTheme.aiIndigo.opacity(0.12), in: Capsule())
-                }
-            }
-        }
-        .tsCardStyle(cornerRadius: TSTheme.radiusMedium, padding: 14)
     }
 
     // MARK: - 3-Segment View Switcher
@@ -653,94 +607,47 @@ struct TranscriptDetailView: View {
     @ViewBuilder
     private var transcriptTabContent: some View {
         if !record.segments.isEmpty {
-            VStack(spacing: 10) {
+            // Lazy: only rows near the viewport are instantiated, even for thousands of segments.
+            // Reads playback.activeSegmentID (changes only at segment boundaries), never currentTime.
+            let activeID = playback.activeSegmentID
+            LazyVStack(spacing: 10) {
                 ForEach(record.segments) { segment in
-                    segmentDialogueCard(segment)
+                    TranscriptSegmentRow(
+                        segment: segment,
+                        isActive: segment.id == activeID,
+                        speakerColor: segment.speakerID.flatMap { speakerColorMap[$0] } ?? TSTheme.inkTertiary,
+                        hasAudio: audioAvailable,
+                        onSeek: { start in
+                            playback.seek(to: start, autoPlay: true)
+                        },
+                        onRenameSpeaker: { id, name in
+                            renamingSpeakerID = id
+                            renamingSpeakerName = name
+                        }
+                    )
+                    .equatable()
                 }
             }
         } else {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(record.correctedText ?? (record.fullText.isEmpty ? "（无文本内容）" : record.fullText))
-                    .font(.body)
-                    .foregroundStyle(TSTheme.inkPrimary)
-                    .lineSpacing(6)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            LazyVStack(alignment: .leading, spacing: 8) {
+                if fallbackParagraphs.isEmpty {
+                    Text("（无文本内容）")
+                        .font(.body)
+                        .foregroundStyle(TSTheme.inkPrimary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    ForEach(fallbackParagraphs.indices, id: \.self) { index in
+                        Text(fallbackParagraphs[index])
+                            .font(.body)
+                            .foregroundStyle(TSTheme.inkPrimary)
+                            .lineSpacing(6)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
             }
             .tsCardStyle(cornerRadius: TSTheme.radiusMedium, padding: 16)
         }
-    }
-
-    private func segmentDialogueCard(_ segment: TranscriptSegment) -> some View {
-        let isActive = playback.isPlaying && playback.currentTime >= segment.startTime && playback.currentTime <= segment.endTime + 0.3
-        let speakerColor = SpeakerColors.color(for: segment.speakerID, in: record)
-        let speakerName = segment.speakerLabel?.isEmpty == false ? segment.speakerLabel! : nil
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                if let speakerName, let speakerID = segment.speakerID {
-                    Button {
-                        TSHaptics.impact(.light)
-                        renamingSpeakerID = speakerID
-                        renamingSpeakerName = speakerName
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(SpeakerColors.initials(for: speakerName))
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 24, height: 24)
-                                .background(speakerColor, in: Circle())
-
-                            Text(speakerName)
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(speakerColor)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Text("\(TranscriptExporter.formatClock(segment.startTime)) - \(TranscriptExporter.formatClock(segment.endTime))")
-                    .font(.caption2.weight(.medium).monospacedDigit())
-                    .foregroundStyle(isActive ? TSTheme.aiIndigo : TSTheme.inkTertiary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(
-                        Capsule().fill(isActive ? TSTheme.aiIndigo.opacity(0.14) : TSTheme.surfaceSecondary)
-                    )
-
-                Spacer()
-
-                if isActive {
-                    Image(systemName: "waveform")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(TSTheme.aiIndigo)
-                }
-            }
-
-            Button {
-                if hasAudio {
-                    TSHaptics.impact(.light)
-                    playback.seek(to: segment.startTime, autoPlay: true)
-                }
-            } label: {
-                Text(segment.text)
-                    .font(.system(size: 16))
-                    .foregroundStyle(TSTheme.inkPrimary)
-                    .lineSpacing(5)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: TSTheme.radiusSmall, style: .continuous)
-                .fill(isActive ? AnyShapeStyle(TSTheme.aiIndigo.opacity(0.09)) : AnyShapeStyle(TSTheme.cardSurfaceGradient))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: TSTheme.radiusSmall, style: .continuous)
-                .strokeBorder(isActive ? TSTheme.aiIndigo.opacity(0.45) : TSTheme.border, lineWidth: isActive ? 1.3 : 0.8)
-        )
     }
 
     // MARK: - Tab 3: Original vs AI Corrected Comparison
@@ -787,12 +694,16 @@ struct TranscriptDetailView: View {
                         .background(TSTheme.privacyGreen.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                     }
 
-                    Text(corrected)
-                        .font(.body)
-                        .foregroundStyle(TSTheme.inkPrimary)
-                        .lineSpacing(6)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(correctedParagraphs.indices, id: \.self) { index in
+                            Text(correctedParagraphs[index])
+                                .font(.body)
+                                .foregroundStyle(TSTheme.inkPrimary)
+                                .lineSpacing(6)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                 }
                 .tsCardStyle(cornerRadius: TSTheme.radiusMedium, padding: 16, accentBorder: TSTheme.aiIndigo.opacity(0.28))
             } else {
@@ -829,12 +740,23 @@ struct TranscriptDetailView: View {
                     .buttonStyle(.plain)
                 }
 
-                Text(record.fullText.isEmpty ? "（无文本内容）" : record.fullText)
-                    .font(.body)
-                    .foregroundStyle(TSTheme.inkSecondary)
-                    .lineSpacing(6)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if originalParagraphs.isEmpty {
+                        Text("（无文本内容）")
+                            .font(.body)
+                            .foregroundStyle(TSTheme.inkSecondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        ForEach(originalParagraphs.indices, id: \.self) { index in
+                            Text(originalParagraphs[index])
+                                .font(.body)
+                                .foregroundStyle(TSTheme.inkSecondary)
+                                .lineSpacing(6)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
             }
             .tsCardStyle(cornerRadius: TSTheme.radiusMedium, padding: 16)
         }
@@ -1105,23 +1027,9 @@ struct TranscriptDetailView: View {
 // MARK: - Interactive Visual Audio Waveform Scrubber
 
 private struct AudioWaveformScrubber: View {
-    let seed: String
+    let bars: [CGFloat]
     let progress: Double
     let onSeek: (Double) -> Void
-
-    private var bars: [CGFloat] {
-        var hash: UInt64 = 1469598103934665603
-        for byte in seed.utf8 {
-            hash ^= UInt64(byte)
-            hash &*= 1099511628211
-        }
-        return (0..<56).map { idx in
-            hash ^= UInt64(idx + 17) &* 0x9E3779B97F4A7C15
-            hash = (hash << 13) ^ (hash >> 7)
-            let normalized = Double(hash % 1000) / 1000.0
-            return CGFloat(0.22 + normalized * 0.78)
-        }
-    }
 
     var body: some View {
         GeometryReader { geo in
@@ -1275,4 +1183,109 @@ private struct ActivityShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+// MARK: - Sticky Visual Waveform Player
+//
+// Extracted into its own view so that only this header observes the high-frequency
+// playback currentTime. The detail page and transcript rows never read currentTime.
+
+private struct AudioPlayerHeaderView: View {
+    let playback: AudioPlaybackService
+    let seed: String
+    let fallbackDuration: Double
+    let rates: [Float]
+
+    private static func makeBars(seed: String) -> [CGFloat] {
+        var hash: UInt64 = 1469598103934665603
+        for byte in seed.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return (0..<56).map { idx in
+            hash ^= UInt64(idx + 17) &* 0x9E3779B97F4A7C15
+            hash = (hash << 13) ^ (hash >> 7)
+            let normalized = Double(hash % 1000) / 1000.0
+            return CGFloat(0.22 + normalized * 0.78)
+        }
+    }
+
+    var body: some View {
+        let effectiveDuration = max(1, playback.duration > 0 ? playback.duration : fallbackDuration)
+        let progress = min(1, max(0, playback.currentTime / effectiveDuration))
+
+        return VStack(spacing: 10) {
+        AudioWaveformScrubber(
+            bars: Self.makeBars(seed: seed),
+            progress: progress,
+            onSeek: { fraction in
+                playback.seek(to: fraction * effectiveDuration, autoPlay: playback.isPlaying)
+            }
+        )
+        .frame(height: 36)
+
+        HStack(spacing: 14) {
+            Text(TranscriptExporter.formatClock(playback.currentTime))
+                .font(.caption2.weight(.semibold).monospacedDigit())
+                .foregroundStyle(TSTheme.inkSecondary)
+                .frame(width: 44, alignment: .leading)
+
+            Spacer()
+
+            Button {
+                TSHaptics.impact(.light)
+                playback.seek(to: max(0, playback.currentTime - 15), autoPlay: playback.isPlaying)
+            } label: {
+                Image(systemName: "gobackward.15")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(TSTheme.inkPrimary)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                TSHaptics.impact(.light)
+                playback.togglePlayPause()
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(TSTheme.aiGradient)
+                        .frame(width: 40, height: 40)
+                        .shadow(color: TSTheme.aiIndigo.opacity(0.30), radius: 8, x: 0, y: 3)
+                    Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(.white)
+                        .offset(x: playback.isPlaying ? 0 : 1)
+                }
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                TSHaptics.impact(.light)
+                playback.seek(to: min(effectiveDuration, playback.currentTime + 15), autoPlay: playback.isPlaying)
+            } label: {
+                Image(systemName: "goforward.15")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(TSTheme.inkPrimary)
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            Menu {
+                ForEach(rates, id: \.self) { rate in
+                    Button("\(String(format: "%.2gx", rate))") {
+                        playback.playbackRate = rate
+                    }
+                }
+            } label: {
+                Text("\(String(format: "%.2gx", playback.playbackRate))")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .foregroundStyle(TSTheme.aiIndigo)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(TSTheme.aiIndigo.opacity(0.12), in: Capsule())
+            }
+        }
+    }
+    .tsCardStyle(cornerRadius: TSTheme.radiusMedium, padding: 14)
 }
