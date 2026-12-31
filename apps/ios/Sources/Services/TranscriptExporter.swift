@@ -8,6 +8,10 @@ public enum ExportFormat: String, CaseIterable, Identifiable {
 
     public var id: String { rawValue }
 
+    public var requiresPro: Bool {
+        self == .srt || self == .json
+    }
+
     public var fileExtension: String {
         switch self {
         case .txt: return "txt"
@@ -67,13 +71,6 @@ public enum TranscriptExporter {
     }
 
     private static func renderTXT(_ record: TranscriptRecord, preferCorrected: Bool) -> String {
-        if let summary = record.summaryText, !summary.isEmpty {
-            lines.append("## AI 摘要与待办")
-            lines.append("")
-            lines.append(summary)
-            lines.append("")
-        }
-
         if preferCorrected, let corrected = record.correctedText, !corrected.isEmpty {
             return corrected
         }
@@ -94,6 +91,13 @@ public enum TranscriptExporter {
             lines.append("- **AI 修正 / Local LLM**: \(modelName) · \(mode.titleZH)")
         }
         lines.append("")
+
+        if let summary = record.summaryText, !summary.isEmpty {
+            lines.append("## AI 摘要与待办")
+            lines.append("")
+            lines.append(summary)
+            lines.append("")
+        }
 
         if preferCorrected, let corrected = record.correctedText, !corrected.isEmpty {
             lines.append("## AI 修正正文")

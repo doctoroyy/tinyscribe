@@ -244,19 +244,15 @@ struct TranscriptDetailView: View {
             Divider()
 
             ForEach(ExportFormat.allCases) { fmt in
-                let requiresPro = (fmt == .srt || fmt == .json)
                 Button {
-                    if requiresPro && !entitlementManager.hasAccess(to: .proExports) {
+                    if fmt.requiresPro && !entitlementManager.hasAccess(to: .proExports) {
                         paywallFeature = .proExports
                         showPaywall = true
                     } else {
                         export(format: fmt)
                     }
                 } label: {
-                    Label(
-                        requiresPro && !entitlementManager.isPro ? "导出 \(fmt.title) (Pro)" : "导出 \(fmt.title)",
-                        systemImage: requiresPro && !entitlementManager.isPro ? "lock.fill" : "square.and.arrow.up"
-                    )
+                    exportFormatLabel(for: fmt)
                 }
             }
         } label: {
@@ -264,9 +260,17 @@ struct TranscriptDetailView: View {
         }
     }
 
+    private func exportFormatLabel(for fmt: ExportFormat) -> some View {
+        let locked = fmt.requiresPro && !entitlementManager.isPro
+        return Label(
+            locked ? "导出 \(fmt.title) (Pro)" : "导出 \(fmt.title)",
+            systemImage: locked ? "lock.fill" : "square.and.arrow.up"
+        )
+    }
+
     private func export(format: ExportFormat) {
         let preferCorrected = (selectedTab == .corrected) && record.hasCorrection
-        if let url = try? TranscriptExporter.writeTemporaryFile(record: record, format: format, preferCorrected: preferCorrected) {
+        if let url = try? TranscriptExporter.writeTemporaryFile(for: record, format: format, preferCorrected: preferCorrected) {
             exportItemURL = url
             showShareSheet = true
         }
@@ -510,8 +514,7 @@ struct TranscriptDetailView: View {
     private func segmentRow(_ segment: TranscriptSegment) -> some View {
         let isActive = playback.isPlaying && playback.currentTime >= segment.startTime && playback.currentTime <= segment.endTime + 0.3
         return Button {
-            playback.seek(to: segment.startTime)
-            if !playback.isPlaying { playback.togglePlay() }
+            playback.seek(to: segment.startTime, autoPlay: true)
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 Text("\(TranscriptExporter.formatClock(segment.startTime)) - \(TranscriptExporter.formatClock(segment.endTime))")
@@ -537,7 +540,7 @@ struct TranscriptDetailView: View {
             Slider(
                 value: Binding(
                     get: { playback.currentTime },
-                    set: { playback.seek(to: $0) }
+                    set: { playback.seek(to: $0, autoPlay: false) }
                 ),
                 in: 0...max(1, playback.duration)
             )
@@ -547,7 +550,7 @@ struct TranscriptDetailView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    playback.togglePlay()
+                    playback.togglePlayPause()
                 } label: {
                     Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
                         .font(.title)
@@ -556,7 +559,7 @@ struct TranscriptDetailView: View {
                 Menu {
                     ForEach(rates, id: \.self) { rate in
                         Button("\(String(format: "%.2gx", rate))") {
-                            playback.setRate(rate)
+                            playback.playbackRate = rate
                         }
                     }
                 } label: {

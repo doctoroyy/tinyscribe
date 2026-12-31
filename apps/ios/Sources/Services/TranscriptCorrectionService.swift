@@ -376,7 +376,7 @@ public final class TranscriptCorrectionService {
             statusMessage = resumeMessage
             do {
                 return try await operation()
-            } catch LocalLLMError.backgroundDeferred {
+            } catch LocalLLMError.suspendedForBackground {
                 try Task.checkCancellation()
                 deferred()
             }
@@ -425,14 +425,10 @@ public final class TranscriptCorrectionService {
 
         let engine = llmEngine
         try await runInForeground(resumeMessage: "正在加载本地大模型 \(model.shortName)…") {
-            try await engine.loadModelIfNeeded(
-                modelID: model.id,
-                path: modelURL.path,
-                contextSize: model.contextSize
-            )
+            try await engine.loadModel(at: modelURL, contextSize: model.contextSize)
         }
 
-        let chunks = TextChunker.split(trimmed, maxChunkChars: 520)
+        let chunks = TranscriptChunker.chunkText(trimmed, maxCharacters: 550)
         var correctedChunks: [String] = []
         let vocabSection = vocabulary?.llmPromptSection
 
@@ -542,11 +538,7 @@ public final class TranscriptCorrectionService {
 
         let engine = llmEngine
         try await runInForeground(resumeMessage: "正在加载本地大模型 \(model.shortName)…") {
-            try await engine.loadModelIfNeeded(
-                modelID: model.id,
-                path: modelURL.path,
-                contextSize: model.contextSize
-            )
+            try await engine.loadModel(at: modelURL, contextSize: model.contextSize)
         }
 
         // Fit within local context budget while preserving start + end context for very long transcripts.
