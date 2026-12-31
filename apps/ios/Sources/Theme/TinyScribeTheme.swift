@@ -1,136 +1,157 @@
 import SwiftUI
 import UIKit
 
+// MARK: - 90 / 8 / 2 Visual System (1.5.0 redesign)
+//
+// 90% neutral surfaces, 8% four-level ink grays, 2% accents:
+// record red (recording only) + ink blue (selection / AI / playback progress).
+// No gradients, no colored borders, no colored shadows.
+
 enum TSTheme {
-    // MARK: - Adaptive Surfaces
-    static let canvas = Color(UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.055, green: 0.059, blue: 0.071, alpha: 1) // #0E0F12
-            : UIColor(red: 0.969, green: 0.965, blue: 0.949, alpha: 1) // #F7F6F2
-    })
-
-    static let surface = Color(UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.094, green: 0.102, blue: 0.122, alpha: 1) // #181A1F
-            : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1)       // #FFFFFF
-    })
-
-    static let surfaceBottom = Color(UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.078, green: 0.086, blue: 0.102, alpha: 1) // #14161A
-            : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1)       // #FFFFFF
-    })
-
-    static let surfaceSecondary = Color(UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.137, green: 0.149, blue: 0.180, alpha: 1) // #23262E
-            : UIColor(red: 0.945, green: 0.937, blue: 0.914, alpha: 1) // #F1EFE9
-    })
-
-    static let border = Color(UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(white: 1.0, alpha: 0.09)
-            : UIColor(red: 0.910, green: 0.898, blue: 0.867, alpha: 1) // #E8E5DD
-    })
-
-    // MARK: - Adaptive Typography
-    static let inkPrimary = Color(UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.961, green: 0.961, blue: 0.969, alpha: 1) // #F5F5F7
-            : UIColor(red: 0.086, green: 0.086, blue: 0.094, alpha: 1) // #161618
-    })
-
-    static let inkSecondary = Color(UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.604, green: 0.612, blue: 0.651, alpha: 1) // #9A9CA6
-            : UIColor(red: 0.420, green: 0.408, blue: 0.376, alpha: 1) // #6B6860
-    })
-
-    static let inkTertiary = Color(UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.408, green: 0.420, blue: 0.463, alpha: 1) // #686B76
-            : UIColor(red: 0.620, green: 0.604, blue: 0.565, alpha: 1) // #9E9A90
-    })
-
-    // MARK: - Brand Accents
-    static let recordRed = Color(red: 0.898, green: 0.224, blue: 0.208)       // #E53935
-    static let recordRedBright = Color(red: 1.0, green: 0.310, blue: 0.271)   // #FF4F45
-    static let aiIndigo = Color(red: 0.357, green: 0.361, blue: 0.902)        // #5B5CE6
-    static let aiViolet = Color(red: 0.486, green: 0.361, blue: 1.0)          // #7C5CFF
-    static let privacyGreen = Color(red: 0.086, green: 0.639, blue: 0.290)    // #16A34A
-    static let warmAmber = Color(red: 0.918, green: 0.549, blue: 0.118)       // #EA8C1E
-
-    // MARK: - Studio Recording Stage (Always Deep Studio)
-    static let studioCanvas = Color(red: 0.059, green: 0.067, blue: 0.086)    // #0F1116
-    static let studioCard = Color(red: 0.098, green: 0.110, blue: 0.141)      // #191C24
-    static let studioBorder = Color.white.opacity(0.10)
-
-    // MARK: - Gradients
-    static var recordGradient: LinearGradient {
-        LinearGradient(
-            colors: [recordRedBright, recordRed],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
+    private static func dyn(_ light: UInt32, _ dark: UInt32, lightAlpha: CGFloat = 1, darkAlpha: CGFloat = 1) -> Color {
+        Color(UIColor { t in
+            t.userInterfaceStyle == .dark
+                ? UIColor(tsHex: dark, alpha: darkAlpha)
+                : UIColor(tsHex: light, alpha: lightAlpha)
+        })
     }
 
-    static var aiGradient: LinearGradient {
-        LinearGradient(
-            colors: [aiIndigo, aiViolet],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
-    }
+    // MARK: 90% Neutral
+    static let canvas          = dyn(0xF7F7F8, 0x000000)
+    static let readingCanvas   = dyn(0xFFFFFF, 0x000000)   // 详情页阅读区
+    static let surface         = dyn(0xFFFFFF, 0x1C1C1E)
+    static let surfaceElevated = dyn(0xFFFFFF, 0x2C2C2E)
+    static let fill            = dyn(0xEFEFF1, 0x2C2C2E)
+    static let separator       = Color(UIColor { t in
+        t.userInterfaceStyle == .dark
+            ? UIColor(red: 84 / 255, green: 84 / 255, blue: 88 / 255, alpha: 0.60)
+            : UIColor(red: 60 / 255, green: 60 / 255, blue: 67 / 255, alpha: 0.18)
+    })
 
-    static var cardSurfaceGradient: LinearGradient {
-        LinearGradient(
-            colors: [surface, surfaceBottom],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-    }
+    // MARK: 8% Ink
+    static let inkPrimary    = dyn(0x111113, 0xF5F5F7)
+    static let inkSecondary  = dyn(0x5C5C63, 0xA1A1A8)
+    static let inkTertiary   = dyn(0x8A8A91, 0x6E6E76)
+    static let inkQuaternary = dyn(0xB8B8BE, 0x48484F)
 
-    // MARK: - Speaker Palette (6 curated tones)
-    static let speakerPalette: [Color] = [
-        Color(red: 0.898, green: 0.420, blue: 0.220), // Terracotta
-        Color(red: 0.231, green: 0.510, blue: 0.965), // Cobalt
-        Color(red: 0.545, green: 0.361, blue: 0.965), // Violet
-        Color(red: 0.063, green: 0.725, blue: 0.506), // Emerald
-        Color(red: 0.925, green: 0.282, blue: 0.600), // Rose
-        Color(red: 0.024, green: 0.714, blue: 0.831), // Cyan
+    // MARK: 2% Accent
+    static let record     = dyn(0xFF3B30, 0xFF453A)
+    static let accent     = dyn(0x2F4A7A, 0x8FA8D6)
+    static let accentSoft = Color(UIColor { t in
+        t.userInterfaceStyle == .dark
+            ? UIColor(tsHex: 0x8FA8D6, alpha: 0.18)
+            : UIColor(tsHex: 0x2F4A7A, alpha: 0.10)
+    })
+    /// 仅删除操作文字，沿用系统语义。
+    static let destructive = dyn(0xFF3B30, 0xFF453A)
+
+    // MARK: Speaker Dots (low saturation, 6pt dots only)
+    static let speakerDots: [Color] = [
+        dyn(0xC98B7B, 0xD9A294), // 陶土
+        dyn(0x7F9BBF, 0x9DB4D2), // 灰蓝
+        dyn(0x8FA98C, 0xA8BFA5), // 鼠尾草
+        dyn(0xB9A06E, 0xCDB78A), // 麦秆
+        dyn(0xA08FB5, 0xB6A8C8), // 灰紫
+        dyn(0x7FA8A3, 0x9BBFBA), // 灰青
     ]
 
-    // MARK: - Radii
-    static let radiusSmall: CGFloat = 14
-    static let radiusMedium: CGFloat = 18
+    /// 说话人圆点颜色，超过 6 人循环使用。
+    static func speakerDot(at index: Int) -> Color {
+        let count = speakerDots.count
+        return speakerDots[((index % count) + count) % count]
+    }
+
+    // MARK: Radii (12 / 16 / 22)
+    static let radiusSmall: CGFloat = 12
+    static let radiusMedium: CGFloat = 16
     static let radiusLarge: CGFloat = 22
+
+    // MARK: Spacing
+    static let pageMargin: CGFloat = 20
+    static let cardPadding: CGFloat = 16
+    static let cardGap: CGFloat = 12
+
+    // MARK: Floating Layer Shadow (only for floating layers)
+    static let floatingShadowOpacity: Double = 0.08
+    static let floatingShadowRadius: CGFloat = 16
+    static let floatingShadowY: CGFloat = 6
+
+    // MARK: - Compatibility Aliases (legacy 1.4.x names)
+    // TODO(redesign-cleanup): remove once all call sites migrate to the new tokens.
+
+    /// legacy → `record`
+    static var recordRed: Color { record }
+    /// legacy → `record`
+    static var recordRedBright: Color { record }
+    /// legacy → `accent`
+    static var aiIndigo: Color { accent }
+    /// legacy → `accent`
+    static var aiViolet: Color { accent }
+    /// legacy → neutral `inkSecondary`
+    static var privacyGreen: Color { inkSecondary }
+    /// legacy → neutral `inkTertiary`
+    static var warmAmber: Color { inkTertiary }
+    /// legacy → neutral `inkTertiary`
+    static var amberAccent: Color { inkTertiary }
+    /// legacy → `surface`
+    static var surfaceBottom: Color { surface }
+    /// legacy → `fill`
+    static var surfaceSecondary: Color { fill }
+    /// legacy → `separator`
+    static var border: Color { separator }
+    /// legacy → `readingCanvas` (recording stage now shares the global canvas)
+    static var studioCanvas: Color { readingCanvas }
+    /// legacy → `surface`
+    static var studioCard: Color { surface }
+    /// legacy → `separator`
+    static var studioBorder: Color { separator }
+    /// legacy → `speakerDots`
+    static var speakerPalette: [Color] { speakerDots }
+
+    /// legacy gradient → solid `record`
+    static var recordGradient: LinearGradient {
+        LinearGradient(colors: [record, record], startPoint: .top, endPoint: .bottom)
+    }
+
+    /// legacy gradient → solid `accent`
+    static var aiGradient: LinearGradient {
+        LinearGradient(colors: [accent, accent], startPoint: .top, endPoint: .bottom)
+    }
+
+    /// legacy gradient → solid `surface`
+    static var cardSurfaceGradient: LinearGradient {
+        LinearGradient(colors: [surface, surface], startPoint: .top, endPoint: .bottom)
+    }
+}
+
+extension UIColor {
+    fileprivate convenience init(tsHex hex: UInt32, alpha: CGFloat = 1) {
+        self.init(
+            red: CGFloat((hex >> 16) & 0xFF) / 255,
+            green: CGFloat((hex >> 8) & 0xFF) / 255,
+            blue: CGFloat(hex & 0xFF) / 255,
+            alpha: alpha
+        )
+    }
 }
 
 // MARK: - Card Modifier
 
 struct TSCardModifier: ViewModifier {
     var cornerRadius: CGFloat = TSTheme.radiusMedium
-    var padding: CGFloat = 16
+    var padding: CGFloat = TSTheme.cardPadding
+    /// legacy: colored borders are no longer drawn; kept for source compatibility.
     var accentBorder: Color? = nil
 
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
         content
             .padding(padding)
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(TSTheme.cardSurfaceGradient)
-            )
+            .background(TSTheme.surface, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(accentBorder ?? TSTheme.border, lineWidth: accentBorder == nil ? 0.8 : 1.2)
-            )
-            .shadow(
-                color: colorScheme == .dark ? .black.opacity(0.28) : Color.black.opacity(0.045),
-                radius: colorScheme == .dark ? 10 : 8,
-                x: 0,
-                y: colorScheme == .dark ? 4 : 3
+                    .strokeBorder(TSTheme.separator, lineWidth: scheme == .dark ? 0.5 : 0)
             )
     }
 }
@@ -138,41 +159,79 @@ struct TSCardModifier: ViewModifier {
 extension View {
     func tsCardStyle(
         cornerRadius: CGFloat = TSTheme.radiusMedium,
-        padding: CGFloat = 16,
+        padding: CGFloat = TSTheme.cardPadding,
         accentBorder: Color? = nil
     ) -> some View {
         modifier(TSCardModifier(cornerRadius: cornerRadius, padding: padding, accentBorder: accentBorder))
     }
+
+    /// 新规范卡片：纯色 surface，深色模式 0.5pt 中性描边，无阴影。
+    func tsSurfaceCard(
+        cornerRadius: CGFloat = TSTheme.radiusMedium,
+        padding: CGFloat = TSTheme.cardPadding
+    ) -> some View {
+        modifier(TSCardModifier(cornerRadius: cornerRadius, padding: padding))
+    }
+
+    /// 悬浮层（底部操作栏、气泡、菜单）专用的轻投影；深色模式不投影。
+    func tsFloatingShadow() -> some View {
+        modifier(TSFloatingShadowModifier())
+    }
 }
 
-// MARK: - Badge Pill
+private struct TSFloatingShadowModifier: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        content.shadow(
+            color: scheme == .dark ? .clear : .black.opacity(TSTheme.floatingShadowOpacity),
+            radius: TSTheme.floatingShadowRadius,
+            x: 0,
+            y: TSTheme.floatingShadowY
+        )
+    }
+}
+
+// MARK: - Badge Pill (neutral)
 
 struct TSBadge: View {
     let text: String
     var systemImage: String? = nil
-    var tint: Color = TSTheme.aiIndigo
+    /// legacy parameter: badges are always neutral now.
+    var tint: Color = TSTheme.inkSecondary
 
     var body: some View {
         HStack(spacing: 4) {
             if let systemImage {
                 Image(systemName: systemImage)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 10, weight: .medium))
             }
             Text(text)
-                .font(.caption2.weight(.semibold))
+                .font(.caption2.weight(.medium))
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .foregroundStyle(tint)
-        .background(tint.opacity(0.13), in: Capsule())
+        .foregroundStyle(TSTheme.inkSecondary)
+        .background(TSTheme.fill, in: Capsule())
     }
 }
 
-// MARK: - Primary Gradient Button Style
+// MARK: - Primary Button Style (solid, legacy name kept)
 
 struct TSGradientButtonStyle: ButtonStyle {
+    /// legacy parameter: `recordGradient` renders a solid record-red button, anything else solid ink blue.
     var gradient: LinearGradient = TSTheme.aiGradient
-    var cornerRadius: CGFloat = 14
+    var cornerRadius: CGFloat = TSTheme.radiusSmall
+    /// Solid fill override. When nil, derived from `gradient`.
+    var fill: Color? = nil
+
+    private var resolvedFill: Color {
+        if let fill { return fill }
+        // LinearGradient 不遵循 Equatable，用反射比较其内部描述来识别旧的录音渐变。
+        return String(reflecting: gradient) == String(reflecting: TSTheme.recordGradient) ? TSTheme.record : TSTheme.accent
+    }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -182,11 +241,21 @@ struct TSGradientButtonStyle: ButtonStyle {
             .padding(.vertical, 11)
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(gradient)
+                    .fill(resolvedFill)
             )
-            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
-            .opacity(configuration.isPressed ? 0.92 : 1.0)
-            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1.0)
+            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+/// 新规范主按钮：墨蓝纯色。
+struct TSPrimaryButtonStyle: ButtonStyle {
+    var fill: Color = TSTheme.accent
+    var cornerRadius: CGFloat = TSTheme.radiusSmall
+
+    func makeBody(configuration: Configuration) -> some View {
+        TSGradientButtonStyle(cornerRadius: cornerRadius, fill: fill).makeBody(configuration: configuration)
     }
 }
 
@@ -203,6 +272,13 @@ enum TSHaptics {
     static func notify(_ type: UINotificationFeedbackGenerator.FeedbackType) {
         let generator = UINotificationFeedbackGenerator()
         generator.notificationOccurred(type)
+    }
+
+    /// 选择变化触感（分段切换、波形跨过整分钟）。
+    @MainActor
+    static func select() {
+        let generator = UISelectionFeedbackGenerator()
+        generator.selectionChanged()
     }
 }
 

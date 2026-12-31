@@ -2,11 +2,14 @@ import ActivityKit
 import SwiftUI
 import WidgetKit
 
+/// 90/8/2 规范：黑底 + 中性文字，录音点使用纯正系统红，次强调使用墨蓝；不使用任何渐变。
 private enum LiveActivityPalette {
-    static let studioBG = Color(red: 0.055, green: 0.059, blue: 0.071)
-    static let recordRed = Color(red: 1.0, green: 0.310, blue: 0.271)
-    static let pausedAmber = Color(red: 0.961, green: 0.620, blue: 0.043)
-    static let aiIndigo = Color(red: 0.486, green: 0.361, blue: 1.0)
+    static let background = Color.black
+    /// #FF453A（深色环境的系统红）
+    static let record = Color(red: 1.0, green: 69 / 255, blue: 58 / 255)
+    /// #8FA8D6 墨蓝（深色变体），用于暂停状态与次级动作
+    static let accent = Color(red: 143 / 255, green: 168 / 255, blue: 214 / 255)
+    static let secondaryText = Color.white.opacity(0.64)
 }
 
 private struct RecordingTimerText: View {
@@ -24,74 +27,69 @@ private struct RecordingTimerText: View {
     }
 }
 
+private struct RecordingStatusDot: View {
+    let isPaused: Bool
+    var size: CGFloat = 8
+
+    var body: some View {
+        Circle()
+            .fill(isPaused ? LiveActivityPalette.accent : LiveActivityPalette.record)
+            .frame(width: size, height: size)
+    }
+}
+
 struct TinyScribeRecordingLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: RecordingActivityAttributes.self) { context in
-            let tint = context.state.isPaused ? LiveActivityPalette.pausedAmber : LiveActivityPalette.recordRed
-            HStack(spacing: 14) {
-                ZStack {
-                    Circle()
-                        .fill(tint.opacity(0.18))
-                        .frame(width: 44, height: 44)
-                    Image(systemName: context.state.isPaused ? "pause.fill" : "waveform")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(tint)
-                }
+            HStack(spacing: 12) {
+                RecordingStatusDot(isPaused: context.state.isPaused, size: 8)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(tint)
-                            .frame(width: 7, height: 7)
-                        Text("声记 TinyScribe")
-                            .font(.subheadline.weight(.semibold))
-                    }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("声记 TinyScribe")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
                     Text(context.state.statusText)
                         .font(.caption)
-                        .foregroundStyle(.white.opacity(0.72))
+                        .foregroundStyle(LiveActivityPalette.secondaryText)
                 }
 
-                Spacer()
+                Spacer(minLength: 8)
 
                 RecordingTimerText(state: context.state)
-                    .font(.system(size: 24, weight: .semibold, design: .rounded))
+                    .font(.system(size: 24, weight: .medium))
                     .foregroundStyle(.white)
                     .frame(maxWidth: 120, alignment: .trailing)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 16)
-            .foregroundStyle(.white)
-            .activityBackgroundTint(LiveActivityPalette.studioBG.opacity(0.94))
+            .activityBackgroundTint(LiveActivityPalette.background)
             .activitySystemActionForegroundColor(.white)
             .widgetURL(RecordingActivityAttributes.recordingURL)
         } dynamicIsland: { context in
-            let tint = context.state.isPaused ? LiveActivityPalette.pausedAmber : LiveActivityPalette.recordRed
-            return DynamicIsland {
+            DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 6) {
-                        Circle()
-                            .fill(tint)
-                            .frame(width: 8, height: 8)
+                        RecordingStatusDot(isPaused: context.state.isPaused, size: 8)
                         Text(context.state.statusText)
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(tint)
+                            .foregroundStyle(.white)
                     }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     RecordingTimerText(state: context.state)
-                        .font(.system(size: 20, weight: .semibold, design: .rounded))
+                        .font(.system(size: 20, weight: .medium))
                         .foregroundStyle(.white)
                         .frame(maxWidth: 100, alignment: .trailing)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     Link(destination: RecordingActivityAttributes.recordingURL) {
                         HStack {
-                            Label("声记 · 端侧离线转写", systemImage: "lock.shield.fill")
-                                .foregroundStyle(.white.opacity(0.78))
+                            Label("声记 · 端侧离线转写", systemImage: "lock.fill")
+                                .foregroundStyle(LiveActivityPalette.secondaryText)
                             Spacer()
                             Text("回到录音台")
                                 .fontWeight(.semibold)
-                                .foregroundStyle(LiveActivityPalette.aiIndigo)
+                                .foregroundStyle(LiveActivityPalette.accent)
                         }
                         .font(.caption)
                         .padding(.top, 4)
@@ -99,26 +97,30 @@ struct TinyScribeRecordingLiveActivity: Widget {
                 }
             } compactLeading: {
                 HStack(spacing: 4) {
-                    Circle()
-                        .fill(tint)
-                        .frame(width: 6, height: 6)
+                    RecordingStatusDot(isPaused: context.state.isPaused, size: 7)
                     Image(systemName: context.state.isPaused ? "pause.fill" : "waveform")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(tint)
+                        .foregroundStyle(context.state.isPaused ? LiveActivityPalette.accent : LiveActivityPalette.record)
                 }
                 .accessibilityLabel(context.state.statusText)
             } compactTrailing: {
                 RecordingTimerText(state: context.state)
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption.weight(.medium))
+                    .monospacedDigit()
                     .foregroundStyle(.white)
                     .frame(width: 52, alignment: .trailing)
             } minimal: {
-                Image(systemName: context.state.isPaused ? "pause.fill" : "waveform")
-                    .foregroundStyle(tint)
-                    .accessibilityLabel(context.state.statusText)
+                if context.state.isPaused {
+                    Image(systemName: "pause.fill")
+                        .foregroundStyle(LiveActivityPalette.accent)
+                        .accessibilityLabel(context.state.statusText)
+                } else {
+                    RecordingStatusDot(isPaused: false, size: 8)
+                        .accessibilityLabel(context.state.statusText)
+                }
             }
             .widgetURL(RecordingActivityAttributes.recordingURL)
-            .keylineTint(tint)
+            .keylineTint(context.state.isPaused ? LiveActivityPalette.accent : LiveActivityPalette.record)
         }
     }
 }
