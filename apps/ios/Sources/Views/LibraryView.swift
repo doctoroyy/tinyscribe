@@ -553,14 +553,30 @@ private struct TranscriptNoteCard: View {
     let record: TranscriptRecord
     let folderName: String?
 
+    /// Only the first couple of lines are ever displayed (lineLimit 2), so never trim/scan the whole
+    /// multi-hour transcript body: inspect a short prefix instead.
+    private static let previewPrefixLength = 240
+
+    private static func previewPrefix(_ text: String) -> String {
+        String(text.prefix(previewPrefixLength)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func hasVisibleText(_ text: String?) -> Bool {
+        guard let text else { return false }
+        // A non-empty body is non-blank unless its leading prefix is blank; check a bounded prefix first.
+        let head = text.prefix(previewPrefixLength)
+        if head.contains(where: { !$0.isWhitespace }) { return true }
+        return head.count == text.count ? false : !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var previewInfo: (text: String, badge: String?, tint: Color) {
-        if let summary = record.summaryText?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
-            return (summary, "AI 摘要", TSTheme.aiIndigo)
+        if let summary = record.summaryText, Self.hasVisibleText(summary) {
+            return (Self.previewPrefix(summary), "AI 摘要", TSTheme.aiIndigo)
         }
-        if let corrected = record.correctedText?.trimmingCharacters(in: .whitespacesAndNewlines), !corrected.isEmpty {
-            return (corrected, "AI 修正", TSTheme.aiViolet)
+        if let corrected = record.correctedText, Self.hasVisibleText(corrected) {
+            return (Self.previewPrefix(corrected), "AI 修正", TSTheme.aiViolet)
         }
-        return (record.fullText.trimmingCharacters(in: .whitespacesAndNewlines), nil, TSTheme.inkSecondary)
+        return (Self.previewPrefix(record.fullText), nil, TSTheme.inkSecondary)
     }
 
     var body: some View {
