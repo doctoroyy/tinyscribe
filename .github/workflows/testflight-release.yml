@@ -60,17 +60,18 @@ jobs:
         id: cache-tinyasr
         uses: actions/cache@v4
         with:
-          path: Vendor/TinyASR.xcframework
-          key: tinyasr-xcframework-ios-${{ hashFiles('Vendor/tinyasr/**', 'scripts/build_tinyasr_xcframework.sh') }}
+          path: core/TinyASR.xcframework
+          key: tinyasr-xcframework-ios-${{ hashFiles('core/tinyasr/**', 'core/scripts/build_tinyasr_xcframework.sh') }}
 
       - name: Build TinyASR XCFramework (iOS)
         if: steps.cache-tinyasr.outputs.cache-hit != 'true'
-        run: bash scripts/build_tinyasr_xcframework.sh ios
+        run: bash core/scripts/build_tinyasr_xcframework.sh ios
 
       - name: Install XcodeGen
         run: brew install xcodegen
 
       - name: Generate Xcode project
+        working-directory: apps/ios
         run: xcodegen generate
 
       - name: Archive, audit, cloud-sign & upload to TestFlight
@@ -90,13 +91,13 @@ jobs:
           PLIST_PATH="${RUNNER_TEMP}/ExportOptions-iOS.plist"
           EXPORT_DIR="${RUNNER_TEMP}/export-ios"
 
-          bash scripts/ci_app_store.sh write-auth-key "${KEY_PATH}"
-          bash scripts/ci_app_store.sh archive "${ARCHIVE_PATH}" "${DERIVED_PATH}" "${BUILD_NUMBER}" "${MARKETING_VERSION}"
-          bash scripts/ci_app_store.sh audit "${ARCHIVE_PATH}"
-          bash scripts/ci_app_store.sh export-options "${PLIST_PATH}" "${DESTINATION}" "${APPLE_TEAM_ID}"
+          bash apps/ios/scripts/ci_app_store.sh write-auth-key "${KEY_PATH}"
+          bash apps/ios/scripts/ci_app_store.sh archive "${ARCHIVE_PATH}" "${DERIVED_PATH}" "${BUILD_NUMBER}" "${MARKETING_VERSION}"
+          bash apps/ios/scripts/ci_app_store.sh audit "${ARCHIVE_PATH}"
+          bash apps/ios/scripts/ci_app_store.sh export-options "${PLIST_PATH}" "${DESTINATION}" "${APPLE_TEAM_ID}"
 
           APP_STORE_CONNECT_API_KEY_PATH="${KEY_PATH}" \
-            bash scripts/ci_app_store.sh export "${ARCHIVE_PATH}" "${EXPORT_DIR}" "${PLIST_PATH}"
+            bash apps/ios/scripts/ci_app_store.sh export "${ARCHIVE_PATH}" "${EXPORT_DIR}" "${PLIST_PATH}"
 
           ARCHIVE_PLIST="${ARCHIVE_PATH}/Info.plist"
           VER="$(/usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleShortVersionString' "${ARCHIVE_PLIST}")"

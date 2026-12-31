@@ -28,17 +28,18 @@ jobs:
         id: cache-tinyasr
         uses: actions/cache@v4
         with:
-          path: Vendor/TinyASR.xcframework
-          key: tinyasr-xcframework-${{ hashFiles('Vendor/tinyasr/**', 'scripts/build_tinyasr_xcframework.sh') }}
+          path: core/TinyASR.xcframework
+          key: tinyasr-xcframework-${{ hashFiles('core/tinyasr/**', 'core/scripts/build_tinyasr_xcframework.sh') }}
 
       - name: Build TinyASR XCFramework
         if: steps.cache-tinyasr.outputs.cache-hit != 'true'
-        run: bash scripts/build_tinyasr_xcframework.sh all
+        run: bash core/scripts/build_tinyasr_xcframework.sh all
 
       - name: Install XcodeGen
         run: brew install xcodegen
 
       - name: Generate Xcode project
+        working-directory: apps/ios
         run: xcodegen generate
 
       - name: Run iOS Simulator unit tests
@@ -58,7 +59,7 @@ jobs:
           ")"
           echo "Using iOS Simulator UDID: ${SIM_ID}"
           xcodebuild test \
-            -project TinyScribe.xcodeproj \
+            -project apps/ios/TinyScribe.xcodeproj \
             -scheme TinyScribe \
             -configuration Debug \
             -destination "platform=iOS Simulator,id=${SIM_ID}" \
@@ -69,5 +70,5 @@ jobs:
           set -euo pipefail
           ARCHIVE_PATH="${RUNNER_TEMP}/TinyScribe-iOS.xcarchive"
           DERIVED_PATH="${RUNNER_TEMP}/dd-ios"
-          bash scripts/ci_app_store.sh archive "${ARCHIVE_PATH}" "${DERIVED_PATH}"
-          bash scripts/ci_app_store.sh audit "${ARCHIVE_PATH}"
+          bash apps/ios/scripts/ci_app_store.sh archive "${ARCHIVE_PATH}" "${DERIVED_PATH}"
+          bash apps/ios/scripts/ci_app_store.sh audit "${ARCHIVE_PATH}"
