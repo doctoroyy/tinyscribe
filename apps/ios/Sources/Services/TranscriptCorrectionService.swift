@@ -449,6 +449,9 @@ public final class TranscriptCorrectionService {
             try await engine.loadModel(at: modelURL, contextSize: model.contextSize)
         }
 
+        let preview = LLMPreviewSession()
+        defer { preview.close() }
+
         let chunks = TranscriptChunker.chunkText(trimmed, maxCharacters: 550)
         var correctedChunks: [String] = []
         var guardNotices: [String] = []
@@ -483,11 +486,15 @@ public final class TranscriptCorrectionService {
                     topP: 0.9,
                     stopStrings: ["<|im_end|>", "<|endoftext|>", "<|im_start|>"]
                 ) { partial in
+                    // Runs on the inference queue: sanitize/join off the main thread and
+                    // forward to the UI at most once per throttle interval.
+                    guard preview.shouldPublishStreamingUpdate() else { return }
                     let cleanedPartial = CorrectionOutputSanitizer.sanitize(partial, fallbackOriginal: chunk)
                     let combined = completedPrefix.isEmpty
                         ? cleanedPartial
                         : completedPrefix + "\n\n" + cleanedPartial
                     Task { @MainActor in
+                        guard preview.isOpen else { return }
                         self.streamingPreview = combined
                     }
                 }
@@ -576,6 +583,9 @@ public final class TranscriptCorrectionService {
             try await engine.loadModel(at: modelURL, contextSize: model.contextSize)
         }
 
+        let preview = LLMPreviewSession()
+        defer { preview.close() }
+
         // Fit within local context budget while preserving start + end context for very long transcripts.
         let clippedInput: String
         if trimmed.count > 2200 {
@@ -603,8 +613,10 @@ public final class TranscriptCorrectionService {
                 topP: 0.9,
                 stopStrings: ["<|im_end|>", "<|endoftext|>", "<|im_start|>"]
             ) { partial in
+                guard preview.shouldPublishStreamingUpdate() else { return }
                 let cleaned = CorrectionOutputSanitizer.sanitize(partial, fallbackOriginal: "")
                 Task { @MainActor in
+                    guard preview.isOpen else { return }
                     self.streamingPreview = cleaned
                 }
             }

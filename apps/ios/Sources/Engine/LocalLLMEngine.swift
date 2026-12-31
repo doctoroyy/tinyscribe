@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import llama
 
 public enum LocalLLMError: LocalizedError {
@@ -35,24 +36,51 @@ private let llamaBackendOnce: Void = {
     llama_backend_init()
 }()
 
-/// Thread-safe on-device LLM inference actor backed by llama.cpp (Metal on device, CPU on Simulator).
-public actor LocalLLMEngine {
-    private var model: OpaquePointer?
-    private var context: OpaquePointer?
-    private var loadedModelPath: String?
-    private var loadedContextSize: UInt32 = 0
-    private let gate = LLMForegroundGate.shared
-
-    public init() {}
+/// Owns the llama.cpp model/context pointers. Every method must run on `LLMInferenceQueue`,
+/// which serializes access, so the storage is safe to share across the actor boundary.
+final class LLMModelStorage: @unchecked Sendable {
+    var model: OpaquePointer?
+    var context: OpaquePointer?
+    var loadedModelPath: String?
+    var loadedContextSize: UInt32 = 0
+    let gate = LLMForegroundGate.shared
+    /// Cancellation token of the request currently executing on the inference queue.
+    let activeCancellation = LLMCancellationToken()
 
     deinit {
+        // Free on the inference queue so we never race an in-flight decode and never block the caller.
+        let ctx = context
+        let mdl = model
+        if ctx == nil && mdl == nil { return }
+        LLMInferenceQueue.queue.async {
+            if let ctx { llama_free(ctx) }
+            if let mdl { llama_model_free(mdl) }
+        }
+    }
+
+    var isLoaded: Bool { model != nil && context != nil }
+
+    func freeModel() {
         if let ctx = context {
             llama_free(ctx)
+            context = nil
         }
         if let mdl = model {
             llama_model_free(mdl)
+            model = nil
         }
+        loadedModelPath = nil
+        loadedContextSize = 0
     }
+}
+
+/// Thread-safe on-device LLM inference actor backed by llama.cpp (Metal on device, CPU on Simulator).
+/// All heavy synchronous llama.cpp work is dispatched to a dedicated serial utility-QoS queue so the
+/// Swift concurrency cooperative pool and the main thread stay responsive.
+public actor LocalLLMEngine {
+    private let storage = LLMModelStorage()
+
+    public init() {}
 
     /// Initializes the global llama.cpp backend once. Safe to call from unit tests and app code.
     public nonisolated static func ensureBackendInitialized() {
@@ -66,28 +94,50 @@ public actor LocalLLMEngine {
     }
 
     public var isLoaded: Bool {
-        model != nil && context != nil
+        get async {
+            let storage = self.storage
+            return (try? await LLMInferenceQueue.run { storage.isLoaded }) ?? false
+        }
     }
 
     public var currentModelPath: String? {
-        loadedModelPath
-    }
-
-    public func loadModel(at url: URL, contextSize: UInt32 = 3072) throws {
-        try gate.perform {
-            try loadModelOnForeground(at: url, contextSize: contextSize)
+        get async {
+            let storage = self.storage
+            return (try? await LLMInferenceQueue.run { storage.loadedModelPath }) ?? nil
         }
     }
 
-    private func loadModelOnForeground(at url: URL, contextSize: UInt32) throws {
-        Self.ensureBackendInitialized()
+    public func loadModel(at url: URL, contextSize: UInt32 = 3072) async throws {
+        let storage = self.storage
+        let token = LLMCancellationToken()
+        try await withTaskCancellationHandler {
+            try await LLMInferenceQueue.run {
+                try token.checkCancellation()
+                storage.activeCancellation.reset()
+                try storage.gate.perform {
+                    try Self.loadModelOnForeground(storage: storage, at: url, contextSize: contextSize, token: token)
+                }
+            }
+        } onCancel: {
+            token.cancel()
+        }
+    }
 
+    private static func loadModelOnForeground(
+        storage: LLMModelStorage,
+        at url: URL,
+        contextSize: UInt32,
+        token: LLMCancellationToken
+    ) throws {
+        ensureBackendInitialized()
+
+        let resolvedContext = LLMRuntimeConfig.resolvedContextSize(requested: contextSize)
         let path = url.path
-        if loadedModelPath == path, loadedContextSize == contextSize, model != nil, context != nil {
+        if storage.loadedModelPath == path, storage.loadedContextSize == resolvedContext, storage.isLoaded {
             return
         }
 
-        freeModel()
+        storage.freeModel()
 
         guard FileManager.default.fileExists(atPath: path) else {
             throw LocalLLMError.modelFileMissing(url.lastPathComponent)
@@ -100,7 +150,7 @@ public actor LocalLLMEngine {
         modelParams.n_gpu_layers = 99
         #endif
 
-        let loadMonitor = LLMLoadMonitor(gate: gate)
+        let loadMonitor = LLMLoadMonitor(gate: storage.gate, token: token)
         modelParams.progress_callback = { _, userData in
             guard let userData else { return true }
             return Unmanaged<LLMLoadMonitor>.fromOpaque(userData).takeUnretainedValue().shouldContinue()
@@ -113,58 +163,62 @@ public actor LocalLLMEngine {
             }
         }
         guard let loadedModel = loaded else {
-            if loadMonitor.aborted || !gate.isAllowed { throw LocalLLMError.suspendedForBackground }
+            if loadMonitor.cancelledByUser { throw CancellationError() }
+            if loadMonitor.aborted || !storage.gate.isAllowed { throw LocalLLMError.suspendedForBackground }
             throw LocalLLMError.modelLoadFailed(url.lastPathComponent)
         }
 
-        if !gate.isAllowed {
+        if token.isCancelled {
+            llama_model_free(loadedModel)
+            throw CancellationError()
+        }
+        if !storage.gate.isAllowed {
             llama_model_free(loadedModel)
             throw LocalLLMError.suspendedForBackground
         }
 
         var ctxParams = llama_context_default_params()
-        ctxParams.n_ctx = contextSize
-        ctxParams.n_batch = 512
-        ctxParams.n_ubatch = 512
-        let cores = ProcessInfo.processInfo.activeProcessorCount
-        let threads = Int32(max(2, min(6, cores - 2)))
+        ctxParams.n_ctx = resolvedContext
+        ctxParams.n_batch = LLMRuntimeConfig.batchSize
+        ctxParams.n_ubatch = LLMRuntimeConfig.microBatchSize
+        let threads = Int32(LLMRuntimeConfig.recommendedThreadCount(
+            processorCount: ProcessInfo.processInfo.activeProcessorCount
+        ))
         ctxParams.n_threads = threads
         ctxParams.n_threads_batch = threads
+
+        // Abort CPU graph execution promptly when the user cancels (Metal checks happen between submissions).
+        let active = storage.activeCancellation
+        ctxParams.abort_callback = { userData in
+            guard let userData else { return false }
+            return Unmanaged<LLMCancellationToken>.fromOpaque(userData).takeUnretainedValue().isCancelled
+        }
+        ctxParams.abort_callback_data = Unmanaged.passUnretained(active).toOpaque()
 
         guard let loadedContext = llama_init_from_model(loadedModel, ctxParams) else {
             llama_model_free(loadedModel)
             throw LocalLLMError.contextInitFailed
         }
 
-        self.model = loadedModel
-        self.context = loadedContext
-        self.loadedModelPath = path
-        self.loadedContextSize = contextSize
+        storage.model = loadedModel
+        storage.context = loadedContext
+        storage.loadedModelPath = path
+        storage.loadedContextSize = resolvedContext
     }
 
     /// Returns false if unloading was postponed because the app is in the background.
     @discardableResult
-    public func unload() -> Bool {
-        if model == nil && context == nil { return true }
-        do {
-            try gate.perform { freeModel() }
-            return true
-        } catch {
-            return false
-        }
-    }
-
-    private func freeModel() {
-        if let ctx = context {
-            llama_free(ctx)
-            context = nil
-        }
-        if let mdl = model {
-            llama_model_free(mdl)
-            model = nil
-        }
-        loadedModelPath = nil
-        loadedContextSize = 0
+    public func unload() async -> Bool {
+        let storage = self.storage
+        return (try? await LLMInferenceQueue.run { () -> Bool in
+            if storage.model == nil && storage.context == nil { return true }
+            do {
+                try storage.gate.perform { storage.freeModel() }
+                return true
+            } catch {
+                return false
+            }
+        }) ?? false
     }
 
     public func generate(
@@ -174,14 +228,60 @@ public actor LocalLLMEngine {
         topP: Float = 0.9,
         stopStrings: [String] = ["<|im_end|>", "<|endoftext|>", "<|im_start|>"],
         onPartialText: (@Sendable (String) -> Void)? = nil
+    ) async throws -> String {
+        let storage = self.storage
+        let token = LLMCancellationToken()
+        return try await withTaskCancellationHandler {
+            try await LLMInferenceQueue.run {
+                try token.checkCancellation()
+                storage.activeCancellation.reset()
+                return try Self.generateOnQueue(
+                    storage: storage,
+                    token: token,
+                    prompt: prompt,
+                    maxTokens: maxTokens,
+                    temperature: temperature,
+                    topP: topP,
+                    stopStrings: stopStrings,
+                    onPartialText: onPartialText
+                )
+            }
+        } onCancel: {
+            token.cancel()
+            // Also flag the context abort callback of the in-flight decode.
+            // activeCancellation is only written from the inference queue except for cancel(), which is atomic.
+            storage.activeCancellation.cancel()
+        }
+    }
+
+    private static func checkStop(_ storage: LLMModelStorage, _ token: LLMCancellationToken) throws {
+        try token.checkCancellation()
+        try Task.checkCancellation()
+        if !storage.gate.isAllowed {
+            throw LocalLLMError.suspendedForBackground
+        }
+    }
+
+    private static func generateOnQueue(
+        storage: LLMModelStorage,
+        token: LLMCancellationToken,
+        prompt: String,
+        maxTokens: Int,
+        temperature: Float,
+        topP: Float,
+        stopStrings: [String],
+        onPartialText: (@Sendable (String) -> Void)?
     ) throws -> String {
-        guard let mdl = model, let ctx = context else {
+        guard let mdl = storage.model, let ctx = storage.context else {
             throw LocalLLMError.notLoaded
         }
         guard let vocab = llama_model_get_vocab(mdl) else {
             throw LocalLLMError.tokenizationFailed
         }
+        let gate = storage.gate
+        let active = storage.activeCancellation
 
+        try checkStop(storage, token)
         try gate.perform {
             if let mem = llama_get_memory(ctx) {
                 llama_memory_clear(mem, true)
@@ -201,12 +301,12 @@ public actor LocalLLMEngine {
             ? Array(promptTokens.suffix(maxPromptTokens))
             : promptTokens
 
-        // Prefill prompt in chunks of n_batch (512)
-        let batchSize = 512
+        // Prefill prompt in small slices so cancellation and the UI get a chance between GPU submissions.
+        let sliceSize = max(16, min(LLMRuntimeConfig.prefillSliceTokens, Int(llama_n_batch(ctx))))
         var offset = 0
         while offset < effectivePrompt.count {
-            try Task.checkCancellation()
-            let end = min(offset + batchSize, effectivePrompt.count)
+            try checkStop(storage, token)
+            let end = min(offset + sliceSize, effectivePrompt.count)
             var chunk = Array(effectivePrompt[offset..<end])
             let decodeStatus: Int32 = try gate.perform {
                 chunk.withUnsafeMutableBufferPointer { buf in
@@ -217,9 +317,11 @@ public actor LocalLLMEngine {
                 }
             }
             if decodeStatus != 0 {
+                if token.isCancelled || active.isCancelled { throw CancellationError() }
                 throw LocalLLMError.decodeFailed(decodeStatus)
             }
             offset = end
+            sched_yield()
         }
 
         // Configure deterministic-leaning sampler chain for faithful ASR correction
@@ -245,8 +347,8 @@ public actor LocalLLMEngine {
         var pendingBytes: [UInt8] = []
         var output = ""
 
-        for _ in 0..<tokenLimit {
-            try Task.checkCancellation()
+        for step in 0..<tokenLimit {
+            try checkStop(storage, token)
 
             let nextToken = try gate.perform { llama_sampler_sample(sampler, ctx, -1) }
             if llama_vocab_is_eog(vocab, nextToken) {
@@ -274,6 +376,7 @@ public actor LocalLLMEngine {
                 }
             }
 
+            try checkStop(storage, token)
             var single = [nextToken]
             let stepStatus: Int32 = try gate.perform {
                 single.withUnsafeMutableBufferPointer { buf in
@@ -284,9 +387,17 @@ public actor LocalLLMEngine {
                 }
             }
             if stepStatus != 0 {
+                if token.isCancelled || active.isCancelled { throw CancellationError() }
                 throw LocalLLMError.decodeFailed(stepStatus)
             }
+
+            if step % LLMRuntimeConfig.yieldEveryTokens == LLMRuntimeConfig.yieldEveryTokens - 1 {
+                // Brief pause lets the compositor and main thread get GPU/CPU time between bursts.
+                Thread.sleep(forTimeInterval: 0.002)
+            }
         }
+
+        try token.checkCancellation()
 
         if !pendingBytes.isEmpty {
             let tail = String(decoding: pendingBytes, as: UTF8.self)
@@ -301,7 +412,7 @@ public actor LocalLLMEngine {
         return output
     }
 
-    private func tokenize(
+    private static func tokenize(
         _ text: String,
         vocab: OpaquePointer,
         addSpecial: Bool,
@@ -332,7 +443,7 @@ public actor LocalLLMEngine {
         return Array(tokens.prefix(Int(count)))
     }
 
-    private func tokenToBytes(_ token: llama_token, vocab: OpaquePointer) -> [UInt8] {
+    private static func tokenToBytes(_ token: llama_token, vocab: OpaquePointer) -> [UInt8] {
         var buf = [CChar](repeating: 0, count: 64)
         var n = buf.withUnsafeMutableBufferPointer { ptr in
             llama_token_to_piece(vocab, token, ptr.baseAddress, Int32(ptr.count), 0, false)
@@ -349,7 +460,7 @@ public actor LocalLLMEngine {
     }
 
     /// Decodes the longest valid UTF-8 prefix from `buffer`, keeping trailing incomplete multi-byte sequences.
-    private func consumeValidUTF8(_ buffer: inout [UInt8]) -> String? {
+    private static func consumeValidUTF8(_ buffer: inout [UInt8]) -> String? {
         guard !buffer.isEmpty else { return nil }
         if let full = String(bytes: buffer, encoding: .utf8) {
             buffer.removeAll(keepingCapacity: true)
@@ -372,10 +483,15 @@ public actor LocalLLMEngine {
 
 private final class LLMLoadMonitor: @unchecked Sendable {
     private let gate: LLMForegroundGate
+    private let token: LLMCancellationToken
     private let lock = NSLock()
     private var didAbort = false
+    private var didCancel = false
 
-    init(gate: LLMForegroundGate) { self.gate = gate }
+    init(gate: LLMForegroundGate, token: LLMCancellationToken) {
+        self.gate = gate
+        self.token = token
+    }
 
     var aborted: Bool {
         lock.lock()
@@ -383,7 +499,19 @@ private final class LLMLoadMonitor: @unchecked Sendable {
         return didAbort
     }
 
+    var cancelledByUser: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return didCancel
+    }
+
     func shouldContinue() -> Bool {
+        if token.isCancelled {
+            lock.lock()
+            didCancel = true
+            lock.unlock()
+            return false
+        }
         if gate.isAllowed { return true }
         lock.lock()
         didAbort = true
