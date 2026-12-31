@@ -1,0 +1,9 @@
+TinyScribe.xcodeproj/
+Vendor/TinyASR.xcframework/
+Vendor/.tinyasr-headers/
+Vendor/tinyasr/target/
+.build/
+DerivedData/
+*.xcarchive
+*.ipa
+.DS_Store

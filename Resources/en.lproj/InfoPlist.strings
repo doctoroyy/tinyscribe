@@ -1,0 +1,2 @@
+"CFBundleDisplayName" = "TinyScribe";
+"NSMicrophoneUsageDescription" = "TinyScribe uses the microphone for offline on-device real-time speech transcription. All audio stays on your device.";
