@@ -1289,3 +1289,4 @@ private struct AudioPlayerHeaderView: View {
     }
     .tsCardStyle(cornerRadius: TSTheme.radiusMedium, padding: 14)
 }
+}
