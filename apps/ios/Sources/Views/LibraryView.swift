@@ -541,7 +541,7 @@ struct LibraryView: View {
     }
 
     private func move(_ ids: Set<UUID>, to folderID: UUID?) {
-        transcriptStore.moveRecords(ids, toFolder: folderID)
+        transcriptStore.moveRecords(ids: ids, to: folderID)
         selection.removeAll()
         isSelecting = false
     }
