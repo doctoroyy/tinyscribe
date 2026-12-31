@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   ios-ci:
-    name: Build TinyASR XCFramework, Run iOS Tests & Archive
+    name: Build TinyASR & llama.cpp XCFrameworks, Run iOS Tests & Archive
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -34,6 +34,19 @@ jobs:
       - name: Build TinyASR XCFramework
         if: steps.cache-tinyasr.outputs.cache-hit != 'true'
         run: bash core/scripts/build_tinyasr_xcframework.sh all
+
+      - name: Cache llama.cpp XCFramework (iOS + Simulator)
+        id: cache-llama
+        uses: actions/cache@v4
+        with:
+          path: core/llama.xcframework
+          key: llama-xcframework-all-b13852-${{ hashFiles('core/scripts/fetch_or_build_llama_xcframework.sh') }}
+
+      - name: Build llama.cpp XCFramework (iOS + Simulator)
+        if: steps.cache-llama.outputs.cache-hit != 'true'
+        run: |
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          bash core/scripts/fetch_or_build_llama_xcframework.sh all
 
       - name: Install XcodeGen
         run: brew install xcodegen

@@ -7,12 +7,12 @@ on:
         description: 'CFBundleVersion (digits only)'
         type: string
         required: false
-        default: '2'
+        default: '3'
       marketing_version:
         description: 'CFBundleShortVersionString'
         type: string
         required: false
-        default: '1.0.0'
+        default: '1.1.0'
 
 permissions:
   contents: read
@@ -41,6 +41,9 @@ jobs:
         if: steps.cache-tinyasr.outputs.cache-hit != 'true'
         run: bash core/scripts/build_tinyasr_xcframework.sh ios
 
+      - name: Fetch prebuilt llama.cpp XCFramework (iOS)
+        run: bash core/scripts/fetch_or_build_llama_xcframework.sh ios
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
@@ -50,8 +53,8 @@ jobs:
 
       - name: Archive, audit & export Ad Hoc IPA (cloud signing)
         env:
-          BUILD_NUMBER: ${{ inputs.build_number || '2' }}
-          MARKETING_VERSION: ${{ inputs.marketing_version || '1.0.0' }}
+          BUILD_NUMBER: ${{ inputs.build_number || '3' }}
+          MARKETING_VERSION: ${{ inputs.marketing_version || '1.1.0' }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID || 'JM3HNWA799' }}
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}

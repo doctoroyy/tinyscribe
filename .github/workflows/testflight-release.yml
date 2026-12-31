@@ -67,6 +67,9 @@ jobs:
         if: steps.cache-tinyasr.outputs.cache-hit != 'true'
         run: bash core/scripts/build_tinyasr_xcframework.sh ios
 
+      - name: Fetch prebuilt llama.cpp XCFramework (iOS)
+        run: bash core/scripts/fetch_or_build_llama_xcframework.sh ios
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
