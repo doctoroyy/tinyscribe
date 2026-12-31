@@ -26,116 +26,10 @@ struct ImportView: View {
             ScrollView {
                 VStack(spacing: 20) {
                     if modelManager.installedLanguages.isEmpty {
-                        VStack(spacing: 12) {
-                            Image(systemName: "arrow.down.circle.fill")
-                                .font(.system(size: 40))
-                                .foregroundStyle(.blue)
-                            Text("尚未安装语音模型")
-                                .font(.headline)
-                            Text("请先在「模型与设置」页下载至少一个语言模型。")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                            Button("前往下载模型") { openModelsTab() }
-                                .buttonStyle(.borderedProminent)
-                        }
-                        .padding(24)
-                        .frame(maxWidth: .infinity)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+                        emptyModelCard
                     } else {
-                        // Language & AI correction options card
-                        VStack(alignment: .leading, spacing: 14) {
-                            Text("识别与修正设置")
-                                .font(.headline)
-
-                            if modelManager.hasLID && modelManager.installedLanguages.count > 1 {
-                                Toggle("自动检测语种 (TinyLID)", isOn: $useAutoDetect)
-                                    .disabled(isProcessing)
-                            }
-
-                            if !useAutoDetect {
-                                Picker("识别语言", selection: $modelManager.selectedLanguageCode) {
-                                    ForEach(modelManager.installedLanguages, id: .self) { code in
-                                        Text("\(ModelCatalog.languageLabel(for: code)) (\(code))").tag(code)
-                                    }
-                                }
-                                .pickerStyle(.menu)
-                                .disabled(isProcessing)
-                            }
-
-                            Divider()
-
-                            if let llm = modelManager.activeLLMModel {
-                                Toggle("转录后自动 AI 修正（\(llm.shortName)）", isOn: $modelManager.autoCorrectionEnabled)
-                                    .disabled(isProcessing)
-                                if modelManager.autoCorrectionEnabled {
-                                    Picker("修正模式", selection: $modelManager.defaultCorrectionMode) {
-                                        ForEach(CorrectionMode.allCases) { mode in
-                                            Text(mode.titleZH).tag(mode)
-                                        }
-                                    }
-                                    .pickerStyle(.segmented)
-                                    .disabled(isProcessing)
-                                }
-                            } else {
-                                HStack {
-                                    Label("下载本地大模型可自动修正错别字", systemImage: "sparkles")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                    Button("去下载") { openModelsTab() }
-                                        .font(.caption.weight(.semibold))
-                                }
-                            }
-                        }
-                        .padding()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
-
-                        // Import trigger card
-                        VStack(spacing: 16) {
-                            if isProcessing {
-                                ProgressView(value: progress)
-                                    .progressViewStyle(.linear)
-                                Text(statusText)
-                                    .font(.subheadline.weight(.medium))
-                                if decodedPosition > 0 && !correctionService.isCorrecting {
-                                    Text("已转录至 \(TranscriptExporter.formatClock(decodedPosition))")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                                if let info = detectedLanguageInfo {
-                                    Text(info)
-                                        .font(.caption)
-                                        .foregroundStyle(.blue)
-                                }
-                                Button("取消", role: .destructive) {
-                                    activeTask?.cancel()
-                                    isProcessing = false
-                                }
-                                .buttonStyle(.bordered)
-                            } else {
-                                Image(systemName: "waveform.badge.plus")
-                                    .font(.system(size: 46))
-                                    .foregroundStyle(Color.accentColor)
-                                Text("导入音频或视频文件")
-                                    .font(.title3.weight(.semibold))
-                                Text("支持 M4A、MP3、WAV、MP4、MOV 等常见格式，采用有界内存分段离线转录，长录音同样流畅。")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                Button {
-                                    showPicker = true
-                                } label: {
-                                    Label("选择文件", systemImage: "folder.fill")
-                                        .frame(maxWidth: .infinity)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.large)
-                            }
-                        }
-                        .padding(24)
-                        .frame(maxWidth: .infinity)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+                        optionsCard
+                        importActionCard
                     }
                 }
                 .padding()
@@ -171,6 +65,126 @@ struct ImportView: View {
                 )
             }
         }
+    }
+
+    private var emptyModelCard: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 40))
+                .foregroundStyle(.blue)
+            Text("尚未安装语音模型")
+                .font(.headline)
+            Text("请先在「模型与设置」页下载至少一个语言模型。")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Button("前往下载模型") { openModelsTab() }
+                .buttonStyle(.borderedProminent)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    private var optionsCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("识别与修正设置")
+                .font(.headline)
+
+            if modelManager.hasLID && modelManager.installedLanguages.count > 1 {
+                Toggle("自动检测语种 (TinyLID)", isOn: $useAutoDetect)
+                    .disabled(isProcessing)
+            }
+
+            if !useAutoDetect {
+                Picker("识别语言", selection: $modelManager.selectedLanguageCode) {
+                    ForEach(modelManager.installedLanguages, id: .self) { code in
+                        Text("\(ModelCatalog.languageLabel(for: code)) (\(code))").tag(code)
+                    }
+                }
+                .pickerStyle(.menu)
+                .disabled(isProcessing)
+            }
+
+            Divider()
+
+            llmOptionsSection
+        }
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    @ViewBuilder
+    private var llmOptionsSection: some View {
+        if let llm = modelManager.activeLLMModel {
+            Toggle("转录后自动 AI 修正（\(llm.shortName)）", isOn: $modelManager.autoCorrectionEnabled)
+                .disabled(isProcessing)
+            if modelManager.autoCorrectionEnabled {
+                Picker("修正模式", selection: $modelManager.defaultCorrectionMode) {
+                    ForEach(CorrectionMode.allCases) { mode in
+                        Text(mode.titleZH).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(isProcessing)
+            }
+        } else {
+            HStack {
+                Label("下载本地大模型可自动修正错别字", systemImage: "sparkles")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("去下载") { openModelsTab() }
+                    .font(.caption.weight(.semibold))
+            }
+        }
+    }
+
+    private var importActionCard: some View {
+        VStack(spacing: 16) {
+            if isProcessing {
+                ProgressView(value: progress)
+                    .progressViewStyle(.linear)
+                Text(statusText)
+                    .font(.subheadline.weight(.medium))
+                if decodedPosition > 0 && !correctionService.isCorrecting {
+                    Text("已转录至 \(TranscriptExporter.formatClock(decodedPosition))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                if let info = detectedLanguageInfo {
+                    Text(info)
+                        .font(.caption)
+                        .foregroundStyle(.blue)
+                }
+                Button("取消", role: .destructive) {
+                    activeTask?.cancel()
+                    isProcessing = false
+                }
+                .buttonStyle(.bordered)
+            } else {
+                Image(systemName: "waveform.badge.plus")
+                    .font(.system(size: 46))
+                    .foregroundStyle(Color.accentColor)
+                Text("导入音频或视频文件")
+                    .font(.title3.weight(.semibold))
+                Text("支持 M4A、MP3、WAV、MP4、MOV 等常见格式，采用有界内存分段离线转录，长录音同样流畅。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button {
+                    showPicker = true
+                } label: {
+                    Label("选择文件", systemImage: "folder.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
     }
 
     private func processImportedFile(_ sourceURL: URL) async {
