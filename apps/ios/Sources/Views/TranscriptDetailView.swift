@@ -726,13 +726,13 @@ struct TranscriptDetailView: View {
                 }
             }
         } else if !record.segments.isEmpty {
-            let activeIndex = playback.activeSegmentIndex
+            let activeID = playback.activeSegmentID
             LazyVStack(alignment: .leading, spacing: 2) {
                 ForEach(Array(record.segments.enumerated()), id: \.element.id) { index, segment in
                     let color = segment.speakerID.flatMap { speakerColorMap[$0] } ?? TSTheme.inkTertiary
                     TranscriptSegmentRow(
                         segment: segment,
-                        isActive: activeIndex == index,
+                        isActive: activeID == segment.id,
                         speakerColor: color,
                         hasAudio: hasAudio,
                         onSeek: { startTime in

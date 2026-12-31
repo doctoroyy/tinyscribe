@@ -17,8 +17,8 @@ struct RecordView: View {
     @State private var confirmDiscard = false
     @State private var dragOffset: CGFloat = 0
     @State private var followsLatest = true
-    @Environment(.scenePhase) private var scenePhase
-    @Environment(.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var activeCustomPrompt: CustomPrompt? {
         guard entitlementManager.isPro, let id = modelManager.selectedCustomPromptID else { return nil }
