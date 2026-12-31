@@ -393,7 +393,7 @@ public actor LocalLLMEngine {
 
             if step % LLMRuntimeConfig.yieldEveryTokens == LLMRuntimeConfig.yieldEveryTokens - 1 {
                 // Brief pause lets the compositor and main thread get GPU/CPU time between bursts.
-                Thread.sleep(forTimeInterval: 0.002)
+                Thread.sleep(forTimeInterval: 0.004)
             }
         }
 

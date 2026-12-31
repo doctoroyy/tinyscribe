@@ -16,9 +16,9 @@ public enum LLMRuntimeConfig {
     /// Prefill is submitted in slices no larger than this, checking cancellation between slices.
     public static let prefillSliceTokens: Int = 128
     /// Yield the CPU briefly every N generated tokens.
-    public static let yieldEveryTokens: Int = 8
+    public static let yieldEveryTokens: Int = 4
     /// Minimum spacing between streaming UI updates pushed to the main actor.
-    public static let uiUpdateInterval: TimeInterval = 0.2
+    public static let uiUpdateInterval: TimeInterval = 0.35
 
     /// Threads handed to llama.cpp. Always leaves at least two cores (or half the cores on tiny devices)
     /// for the main thread and the system compositor, and never uses more than 4.

@@ -346,6 +346,13 @@ public final class TranscriptCorrectionService {
         LLMForegroundGate.shared.observeApplicationLifecycle()
     }
 
+
+    private nonisolated static func previewTail(_ text: String, maxCharacters: Int = 240) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > maxCharacters else { return trimmed }
+        return "…" + String(trimmed.suffix(maxCharacters))
+    }
+
     public func unloadModel() async {
         let unloaded = await llmEngine.unload()
         pendingUnload = !unloaded
@@ -490,12 +497,10 @@ public final class TranscriptCorrectionService {
                     // forward to the UI at most once per throttle interval.
                     guard preview.shouldPublishStreamingUpdate() else { return }
                     let cleanedPartial = CorrectionOutputSanitizer.sanitize(partial, fallbackOriginal: chunk)
-                    let combined = completedPrefix.isEmpty
-                        ? cleanedPartial
-                        : completedPrefix + "\n\n" + cleanedPartial
+                    let tail = Self.previewTail(cleanedPartial)
                     Task { @MainActor in
                         guard preview.isOpen else { return }
-                        self.streamingPreview = combined
+                        self.streamingPreview = tail
                     }
                 }
             }
@@ -514,7 +519,7 @@ public final class TranscriptCorrectionService {
                 guardNotices.append(chunks.count > 1 ? "第 \(index + 1) 段：\(notice)" : notice)
             }
             correctedChunks.append(decision.text)
-            streamingPreview = correctedChunks.joined(separator: "\n\n")
+            streamingPreview = Self.previewTail(decision.text)
         }
 
         var finalOutput = correctedChunks.joined(separator: "\n\n")
@@ -614,7 +619,7 @@ public final class TranscriptCorrectionService {
                 stopStrings: ["<|im_end|>", "<|endoftext|>", "<|im_start|>"]
             ) { partial in
                 guard preview.shouldPublishStreamingUpdate() else { return }
-                let cleaned = CorrectionOutputSanitizer.sanitize(partial, fallbackOriginal: "")
+                let cleaned = Self.previewTail(CorrectionOutputSanitizer.sanitize(partial, fallbackOriginal: ""))
                 Task { @MainActor in
                     guard preview.isOpen else { return }
                     self.streamingPreview = cleaned

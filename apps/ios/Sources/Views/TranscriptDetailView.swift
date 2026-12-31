@@ -383,19 +383,11 @@ struct TranscriptDetailView: View {
                 }
 
                 if correctionService.isSummarizing {
-                    ProgressView(value: correctionService.progress)
-                        .tint(TSTheme.aiIndigo)
-                    Text(correctionService.statusMessage)
-                        .font(.caption)
-                        .foregroundStyle(TSTheme.inkSecondary)
-                    if !correctionService.streamingPreview.isEmpty {
-                        Text(correctionService.streamingPreview)
-                            .font(.footnote)
-                            .foregroundStyle(TSTheme.inkPrimary)
-                            .padding(12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(TSTheme.surfaceSecondary, in: RoundedRectangle(cornerRadius: 12))
-                    }
+                    AIStreamingProgressBox(
+                        correctionService: correctionService,
+                        showCancelButton: false,
+                        onCancel: { summaryTask?.cancel() }
+                    )
                 } else if let summary = record.summaryText, !summary.isEmpty {
                     let lines = summary.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
                     VStack(alignment: .leading, spacing: 8) {
@@ -502,26 +494,11 @@ struct TranscriptDetailView: View {
             }
 
             if correctionService.isCorrecting {
-                ProgressView(value: correctionService.progress)
-                    .tint(TSTheme.aiIndigo)
-                HStack {
-                    Text(correctionService.statusMessage)
-                        .font(.caption)
-                        .foregroundStyle(TSTheme.inkSecondary)
-                    Spacer()
-                    Button("取消", role: .destructive) {
-                        correctionTask?.cancel()
-                    }
-                    .font(.caption.weight(.semibold))
-                }
-                if !correctionService.streamingPreview.isEmpty {
-                    Text(correctionService.streamingPreview)
-                        .font(.footnote)
-                        .foregroundStyle(TSTheme.inkPrimary)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(TSTheme.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10))
-                }
+                AIStreamingProgressBox(
+                    correctionService: correctionService,
+                    showCancelButton: true,
+                    onCancel: { correctionTask?.cancel() }
+                )
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -1289,4 +1266,46 @@ private struct AudioPlayerHeaderView: View {
     }
     .tsCardStyle(cornerRadius: TSTheme.radiusMedium, padding: 14)
 }
+}
+
+
+// MARK: - Isolated Streaming Progress Box
+
+/// Leaf view that isolates `correctionService.progress`, `statusMessage`, and `streamingPreview`
+/// observation so `TranscriptDetailView` and its `ScrollView` never re-render or shift height while scrolling.
+private struct AIStreamingProgressBox: View {
+    let correctionService: TranscriptCorrectionService
+    let showCancelButton: Bool
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ProgressView(value: correctionService.progress)
+                .tint(TSTheme.aiIndigo)
+
+            HStack {
+                Text(correctionService.statusMessage)
+                    .font(.caption)
+                    .foregroundStyle(TSTheme.inkSecondary)
+                    .lineLimit(1)
+                Spacer()
+                if showCancelButton {
+                    Button("取消", role: .destructive, action: onCancel)
+                        .font(.caption.weight(.semibold))
+                }
+            }
+
+            if !correctionService.streamingPreview.isEmpty {
+                Text(correctionService.streamingPreview)
+                    .font(.footnote)
+                    .foregroundStyle(TSTheme.inkPrimary)
+                    .lineLimit(4)
+                    .truncationMode(.head)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, minHeight: 74, maxHeight: 74, alignment: .topLeading)
+                    .clipped()
+                    .background(TSTheme.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+    }
 }
