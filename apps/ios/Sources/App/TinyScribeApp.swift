@@ -2,7 +2,7 @@ import SwiftUI
 
 @main
 struct TinyScribeApp: App {
-    @Environment(.scenePhase) private var scenePhase
+    @Environment(\.scenePhase) private var scenePhase
     @State private var modelManager = ModelManager()
     @State private var transcriptStore = TranscriptStore()
     @State private var correctionService = TranscriptCorrectionService()

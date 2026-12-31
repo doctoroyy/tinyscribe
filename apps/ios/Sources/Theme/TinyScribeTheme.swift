@@ -113,7 +113,7 @@ struct TSCardModifier: ViewModifier {
     var padding: CGFloat = 16
     var accentBorder: Color? = nil
 
-    @Environment(.colorScheme) private var colorScheme
+    @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
         content
