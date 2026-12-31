@@ -8,6 +8,7 @@ public enum LocalLLMError: LocalizedError {
     case tokenizationFailed
     case decodeFailed(Int32)
     case notLoaded
+    case suspendedForBackground
 
     public var errorDescription: String? {
         switch self {
@@ -23,6 +24,8 @@ public enum LocalLLMError: LocalizedError {
             return "模型推理中断（错误码 \(code)）。"
         case .notLoaded:
             return "本地大模型尚未加载。"
+        case .suspendedForBackground:
+            return "已暂停 AI 修正，回到前台后自动继续。"
         }
     }
 }
@@ -38,6 +41,7 @@ public actor LocalLLMEngine {
     private var context: OpaquePointer?
     private var loadedModelPath: String?
     private var loadedContextSize: UInt32 = 0
+    private let gate = LLMForegroundGate.shared
 
     public init() {}
 
@@ -70,6 +74,12 @@ public actor LocalLLMEngine {
     }
 
     public func loadModel(at url: URL, contextSize: UInt32 = 3072) throws {
+        try gate.perform {
+            try loadModelOnForeground(at: url, contextSize: contextSize)
+        }
+    }
+
+    private func loadModelOnForeground(at url: URL, contextSize: UInt32) throws {
         Self.ensureBackendInitialized()
 
         let path = url.path
@@ -77,7 +87,7 @@ public actor LocalLLMEngine {
             return
         }
 
-        unload()
+        freeModel()
 
         guard FileManager.default.fileExists(atPath: path) else {
             throw LocalLLMError.modelFileMissing(url.lastPathComponent)
@@ -90,10 +100,26 @@ public actor LocalLLMEngine {
         modelParams.n_gpu_layers = 99
         #endif
 
-        guard let loadedModel = path.withCString({ cPath in
-            llama_model_load_from_file(cPath, modelParams)
-        }) else {
+        let loadMonitor = LLMLoadMonitor(gate: gate)
+        modelParams.progress_callback = { _, userData in
+            guard let userData else { return true }
+            return Unmanaged<LLMLoadMonitor>.fromOpaque(userData).takeUnretainedValue().shouldContinue()
+        }
+        modelParams.progress_callback_user_data = Unmanaged.passUnretained(loadMonitor).toOpaque()
+
+        let loaded = withExtendedLifetime(loadMonitor) {
+            path.withCString { cPath in
+                llama_model_load_from_file(cPath, modelParams)
+            }
+        }
+        guard let loadedModel = loaded else {
+            if loadMonitor.aborted || !gate.isAllowed { throw LocalLLMError.suspendedForBackground }
             throw LocalLLMError.modelLoadFailed(url.lastPathComponent)
+        }
+
+        if !gate.isAllowed {
+            llama_model_free(loadedModel)
+            throw LocalLLMError.suspendedForBackground
         }
 
         var ctxParams = llama_context_default_params()
@@ -116,7 +142,19 @@ public actor LocalLLMEngine {
         self.loadedContextSize = contextSize
     }
 
-    public func unload() {
+    /// Returns false if unloading was postponed because the app is in the background.
+    @discardableResult
+    public func unload() -> Bool {
+        if model == nil && context == nil { return true }
+        do {
+            try gate.perform { freeModel() }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func freeModel() {
         if let ctx = context {
             llama_free(ctx)
             context = nil
@@ -144,8 +182,10 @@ public actor LocalLLMEngine {
             throw LocalLLMError.tokenizationFailed
         }
 
-        if let mem = llama_get_memory(ctx) {
-            llama_memory_clear(mem, true)
+        try gate.perform {
+            if let mem = llama_get_memory(ctx) {
+                llama_memory_clear(mem, true)
+            }
         }
 
         // Tokenize prompt
@@ -168,9 +208,13 @@ public actor LocalLLMEngine {
             try Task.checkCancellation()
             let end = min(offset + batchSize, effectivePrompt.count)
             var chunk = Array(effectivePrompt[offset..<end])
-            let decodeStatus: Int32 = chunk.withUnsafeMutableBufferPointer { buf in
-                let batch = llama_batch_get_one(buf.baseAddress, Int32(buf.count))
-                return llama_decode(ctx, batch)
+            let decodeStatus: Int32 = try gate.perform {
+                chunk.withUnsafeMutableBufferPointer { buf in
+                    let batch = llama_batch_get_one(buf.baseAddress, Int32(buf.count))
+                    let result = llama_decode(ctx, batch)
+                    llama_synchronize(ctx)
+                    return result
+                }
             }
             if decodeStatus != 0 {
                 throw LocalLLMError.decodeFailed(decodeStatus)
@@ -204,7 +248,7 @@ public actor LocalLLMEngine {
         for _ in 0..<tokenLimit {
             try Task.checkCancellation()
 
-            let nextToken = llama_sampler_sample(sampler, ctx, -1)
+            let nextToken = try gate.perform { llama_sampler_sample(sampler, ctx, -1) }
             if llama_vocab_is_eog(vocab, nextToken) {
                 break
             }
@@ -231,9 +275,13 @@ public actor LocalLLMEngine {
             }
 
             var single = [nextToken]
-            let stepStatus: Int32 = single.withUnsafeMutableBufferPointer { buf in
-                let batch = llama_batch_get_one(buf.baseAddress, 1)
-                return llama_decode(ctx, batch)
+            let stepStatus: Int32 = try gate.perform {
+                single.withUnsafeMutableBufferPointer { buf in
+                    let batch = llama_batch_get_one(buf.baseAddress, 1)
+                    let result = llama_decode(ctx, batch)
+                    llama_synchronize(ctx)
+                    return result
+                }
             }
             if stepStatus != 0 {
                 throw LocalLLMError.decodeFailed(stepStatus)
@@ -319,5 +367,27 @@ public actor LocalLLMEngine {
             }
         }
         return nil
+    }
+}
+
+private final class LLMLoadMonitor: @unchecked Sendable {
+    private let gate: LLMForegroundGate
+    private let lock = NSLock()
+    private var didAbort = false
+
+    init(gate: LLMForegroundGate) { self.gate = gate }
+
+    var aborted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return didAbort
+    }
+
+    func shouldContinue() -> Bool {
+        if gate.isAllowed { return true }
+        lock.lock()
+        didAbort = true
+        lock.unlock()
+        return false
     }
 }

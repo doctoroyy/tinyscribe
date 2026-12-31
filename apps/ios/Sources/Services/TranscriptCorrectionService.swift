@@ -218,9 +218,20 @@ public final class TranscriptCorrectionService {
     public private(set) var progress: Double = 0
     public private(set) var statusMessage: String = ""
     public private(set) var streamingPreview: String = ""
+    public private(set) var isDeferredUntilForeground = false
+
+    public static let deferredMessage = "已保存原始转写，回到前台后自动修正"
 
     private let llmEngine = LocalLLMEngine()
     private var memoryWarningObserver: NSObjectProtocol?
+    private var activeObserver: NSObjectProtocol?
+    private var pendingUnload = false
+    private var correctionLease: BackgroundTaskLease?
+    private var finalizationLease: BackgroundTaskLease?
+
+    func adoptFinalizationLease(_ lease: BackgroundTaskLease?) {
+        finalizationLease = lease
+    }
 
     public init() {
         memoryWarningObserver = NotificationCenter.default.addObserver(
@@ -233,10 +244,69 @@ public final class TranscriptCorrectionService {
                 await self.unloadModel()
             }
         }
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.pendingUnload, !self.isCorrecting else { return }
+                await self.unloadModel()
+            }
+        }
+        LLMForegroundGate.shared.observeApplicationLifecycle()
     }
 
     public func unloadModel() async {
-        await llmEngine.unload()
+        let unloaded = await llmEngine.unload()
+        pendingUnload = !unloaded
+    }
+
+    private func deferred() {
+        isDeferredUntilForeground = true
+        statusMessage = Self.deferredMessage
+        // The original transcript is already saved, so iOS may suspend the app.
+        correctionLease?.end()
+        finalizationLease?.end()
+    }
+
+    private func waitForForeground() async throws {
+        let gate = LLMForegroundGate.shared
+        gate.synchronizeWithApplication()
+        if !gate.isAllowed { deferred() }
+        try await gate.waitUntilAllowed { [weak self] in
+            self?.deferred()
+        }
+        if isDeferredUntilForeground {
+            isDeferredUntilForeground = false
+        }
+        if UIApplication.shared.applicationState != .background {
+            correctionLease?.begin()
+        }
+    }
+
+    private func runInForeground<T>(
+        resumeMessage: String,
+        _ operation: () async throws -> T
+    ) async throws -> T {
+        while true {
+            let needsWait = !LLMForegroundGate.shared.isAllowed || isDeferredUntilForeground
+                || UIApplication.shared.applicationState == .background
+            try await waitForForeground()
+            if needsWait { statusMessage = resumeMessage }
+            do {
+                return try await operation()
+            } catch LocalLLMError.suspendedForBackground {
+                isDeferredUntilForeground = true
+                statusMessage = Self.deferredMessage
+                // Acquire no new assertion; the suspended operation already stopped submitting GPU work.
+                if LLMForegroundGate.shared.isAllowed == false {
+                    correctionLease?.end()
+                    finalizationLease?.end()
+                }
+                try Task.checkCancellation()
+            }
+        }
     }
 
     public func correct(
@@ -258,20 +328,33 @@ public final class TranscriptCorrectionService {
             )
         }
 
+        LLMForegroundGate.shared.observeApplicationLifecycle()
         isCorrecting = true
         progress = 0.05
-        statusMessage = "正在加载 \(model.shortName)…"
+        let loadingMessage = "正在加载 \(model.shortName)…"
+        statusMessage = loadingMessage
         streamingPreview = ""
         onProgress?(0.05, statusMessage)
 
+        let lease = BackgroundTaskLease(name: "TinyScribe.TranscriptCorrection")
+        correctionLease?.end()
+        correctionLease = lease
+
         defer {
+            lease.end()
+            if correctionLease === lease { correctionLease = nil }
             isCorrecting = false
+            isDeferredUntilForeground = false
             progress = 0
             statusMessage = ""
         }
 
         let startedAt = Date()
-        try await llmEngine.loadModel(at: modelURL, contextSize: model.contextSize)
+        let engine = llmEngine
+        let contextSize = model.contextSize
+        try await runInForeground(resumeMessage: loadingMessage) {
+            try await engine.loadModel(at: modelURL, contextSize: contextSize)
+        }
         try Task.checkCancellation()
 
         let chunks = TranscriptChunker.chunkText(trimmed, maxCharacters: 550)
@@ -285,7 +368,7 @@ public final class TranscriptCorrectionService {
             statusMessage = chunkHeader
             let baseFraction = 0.12 + 0.85 * (Double(index) / Double(max(1, chunks.count)))
             progress = baseFraction
-            onProgress?(baseFraction, chunkHeader)
+            onProgress?(baseFraction, statusMessage)
 
             let prompt = CorrectionPromptBuilder.buildChatMLPrompt(
                 rawText: chunk,
@@ -297,19 +380,22 @@ public final class TranscriptCorrectionService {
             let maxTokens = min(1024, max(192, chunk.count * 2 + 128))
             let completedPrefix = correctedChunks.joined(separator: "\n\n")
 
-            let rawGenerated = try await llmEngine.generate(
-                prompt: prompt,
-                maxTokens: maxTokens,
-                temperature: 0.15,
-                topP: 0.9,
-                stopStrings: ["<|im_end|>", "<|endoftext|>", "<|im_start|>"]
-            ) { partial in
-                let cleanedPartial = CorrectionOutputSanitizer.sanitize(partial, fallbackOriginal: chunk)
-                let combined = completedPrefix.isEmpty
-                    ? cleanedPartial
-                    : completedPrefix + "\n\n" + cleanedPartial
-                Task { @MainActor in
-                    self.streamingPreview = combined
+            // Completed chunks are kept; only the interrupted chunk is regenerated.
+            let rawGenerated = try await runInForeground(resumeMessage: chunkHeader) {
+                try await engine.generate(
+                    prompt: prompt,
+                    maxTokens: maxTokens,
+                    temperature: 0.15,
+                    topP: 0.9,
+                    stopStrings: ["<|im_end|>", "<|endoftext|>", "<|im_start|>"]
+                ) { partial in
+                    let cleanedPartial = CorrectionOutputSanitizer.sanitize(partial, fallbackOriginal: chunk)
+                    let combined = completedPrefix.isEmpty
+                        ? cleanedPartial
+                        : completedPrefix + "\n\n" + cleanedPartial
+                    Task { @MainActor in
+                        self.streamingPreview = combined
+                    }
                 }
             }
 
@@ -322,6 +408,12 @@ public final class TranscriptCorrectionService {
         let elapsed = Date().timeIntervalSince(startedAt)
         progress = 1.0
         onProgress?(1.0, "修正完成")
+
+        // Brief assertion for the caller to persist the corrected transcript.
+        let saveLease = BackgroundTaskLease(name: "TinyScribe.SaveCorrection")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            MainActor.assumeIsolated { saveLease.end() }
+        }
 
         return CorrectionResult(
             correctedText: finalOutput,

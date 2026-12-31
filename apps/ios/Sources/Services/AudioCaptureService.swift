@@ -16,9 +16,36 @@ public enum AudioCaptureError: LocalizedError {
 }
 
 public final class AudioCaptureService: @unchecked Sendable {
-    private let engine = AVAudioEngine()
+    // Control state is confined to the main thread.
+    private var engine = AVAudioEngine()
+    private var machine = AudioCaptureStateMachine()
+    private var observers: [NSObjectProtocol] = []
+    private var pcmCallback: (@Sendable ([Float]) -> Void)?
+    private var levelCallback: (@Sendable (Float) -> Void)?
+    private var installedFormat: AVAudioFormat?
+    private var pendingRecovery: DispatchWorkItem?
+    private var recoveryAttempts = 0
+    private var sessionID = 0
+    private var mediaServicesLost = false
+
+    // Shared with the realtime audio callback.
+    private let dataLock = NSLock()
     private var audioFile: AVAudioFile?
-    private var isRunning = false
+    private var tapGeneration = 0
+
+    private static let activeLock = NSLock()
+    private static var activeServices = Set<ObjectIdentifier>()
+
+    public static var isAnyRecordingActive: Bool {
+        activeLock.lock()
+        defer { activeLock.unlock() }
+        return !activeServices.isEmpty
+    }
+
+    public var onStateChange: (@MainActor (AudioCaptureState, String?) -> Void)?
+
+    public var state: AudioCaptureState { machine.state }
+
     private let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
         sampleRate: 16_000,
@@ -27,6 +54,20 @@ public final class AudioCaptureService: @unchecked Sendable {
     )!
 
     public init() {}
+
+    deinit {
+        pendingRecovery?.cancel()
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        Self.setActive(ObjectIdentifier(self), false)
+    }
+
+    private static func setActive(_ id: ObjectIdentifier, _ active: Bool) {
+        activeLock.lock()
+        if active { activeServices.insert(id) } else { activeServices.remove(id) }
+        activeLock.unlock()
+    }
 
     public static func requestPermission() async -> Bool {
         await withCheckedContinuation { cont in
@@ -41,44 +82,138 @@ public final class AudioCaptureService: @unchecked Sendable {
         onPCMChunk: @escaping @Sendable ([Float]) -> Void,
         onLevel: @escaping @Sendable (Float) -> Void
     ) throws {
-        guard !isRunning else { return }
+        guard !machine.wantsRecording else { return }
 
+        do {
+            try activateAudioSession()
+            // Write recorded audio as AAC .m4a for synchronized playback later
+            let fileSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 16_000,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
+            ]
+            let file = try AVAudioFile(
+                forWriting: recordingURL,
+                settings: fileSettings,
+                commonFormat: .pcmFormatFloat32,
+                interleaved: false
+            )
+            dataLock.lock()
+            audioFile = file
+            dataLock.unlock()
+
+            pcmCallback = onPCMChunk
+            levelCallback = onLevel
+            sessionID += 1
+            recoveryAttempts = 0
+            mediaServicesLost = false
+
+            try installTapAndStartEngine()
+            machine.handle(.started)
+            Self.setActive(ObjectIdentifier(self), true)
+            registerObservers()
+        } catch {
+            tearDownGraph()
+            closeFile()
+            pcmCallback = nil
+            levelCallback = nil
+            machine.handle(.stopped)
+            Self.setActive(ObjectIdentifier(self), false)
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            throw error
+        }
+    }
+
+    public func stop() {
+        guard machine.wantsRecording else { return }
+        machine.handle(.stopped)
+        sessionID += 1
+        pendingRecovery?.cancel()
+        pendingRecovery = nil
+        removeObservers()
+
+        if mediaServicesLost {
+            invalidateTap()
+            engine = AVAudioEngine()
+        } else {
+            tearDownGraph()
+        }
+        mediaServicesLost = false
+        closeFile()
+        pcmCallback = nil
+        levelCallback = nil
+        Self.setActive(ObjectIdentifier(self), false)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    /// Called when the app returns to the foreground. Never stops a recording.
+    public func recoverIfNeeded() {
+        guard machine.wantsRecording else { return }
+        recoveryAttempts = 0
+        handle(.becameActive)
+    }
+
+    private func activateAudioSession() throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(
-            .playAndRecord,
-            mode: .measurement,
-            options: [.defaultToSpeaker, .allowBluetoothHFP]
-        )
-        try session.setActive(true, options: .notifyOthersOnDeactivation)
+        let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
+        if session.category != .playAndRecord || session.mode != .default || session.categoryOptions != options {
+            try session.setCategory(.playAndRecord, mode: .default, options: options)
+        }
+        try session.setActive(true)
+    }
+
+    private func invalidateTap() {
+        dataLock.lock()
+        tapGeneration += 1
+        dataLock.unlock()
+    }
+
+    private func tearDownGraph() {
+        // Invalidate callbacks first. Do not hold dataLock while stopping the engine:
+        // stopping may wait for an audio callback that needs the same lock.
+        invalidateTap()
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        installedFormat = nil
+    }
+
+    private func closeFile() {
+        dataLock.lock()
+        let file = audioFile
+        audioFile = nil
+        dataLock.unlock()
+        // Release the AVAudioFile to finalize the .m4a container.
+        if #available(iOS 18.0, *) {
+            file?.close()
+        }
+    }
+
+    private func installTapAndStartEngine() throws {
+        guard let onPCMChunk = pcmCallback, let onLevel = levelCallback else { return }
 
         let inputNode = engine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw AudioCaptureError.invalidInputFormat
         }
-
         guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
             throw AudioCaptureError.converterFailed
         }
 
-        // Write recorded audio as AAC .m4a for synchronized playback later
-        let fileSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: 16_000,
-            AVNumberOfChannelsKey: 1,
-            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
-        ]
-        self.audioFile = try AVAudioFile(
-            forWriting: recordingURL,
-            settings: fileSettings,
-            commonFormat: .pcmFormatFloat32,
-            interleaved: false
-        )
+        dataLock.lock()
+        tapGeneration += 1
+        let generation = tapGeneration
+        dataLock.unlock()
 
         let ratio = 16_000.0 / inputFormat.sampleRate
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
             guard let self else { return }
+            guard buffer.frameLength > 0,
+                  buffer.format.sampleRate == inputFormat.sampleRate,
+                  buffer.format.channelCount == inputFormat.channelCount else { return }
+
             let outCapacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 64
             guard let outBuffer = AVAudioPCMBuffer(pcmFormat: self.targetFormat, frameCapacity: outCapacity) else {
                 return
@@ -99,8 +234,6 @@ public final class AudioCaptureService: @unchecked Sendable {
             guard status != .error, outBuffer.frameLength > 0,
                   let channelData = outBuffer.floatChannelData?[0] else { return }
 
-            try? self.audioFile?.write(from: outBuffer)
-
             let count = Int(outBuffer.frameLength)
             var samples = [Float](repeating: 0, count: count)
             var sumSq: Float = 0
@@ -111,21 +244,210 @@ public final class AudioCaptureService: @unchecked Sendable {
             }
             let rms = sqrt(sumSq / Float(max(1, count)))
             let normalizedLevel = min(1.0, max(0.0, rms * 6.0))
-            onLevel(normalizedLevel)
+
+            self.dataLock.lock()
+            guard self.tapGeneration == generation, let file = self.audioFile else {
+                self.dataLock.unlock()
+                return
+            }
+            try? file.write(from: outBuffer)
             onPCMChunk(samples)
+            self.dataLock.unlock()
+
+            onLevel(normalizedLevel)
         }
 
+        installedFormat = inputFormat
         engine.prepare()
         try engine.start()
-        isRunning = true
     }
 
-    public func stop() {
-        guard isRunning else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        audioFile = nil
-        isRunning = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    // MARK: - System notifications
+
+    private func observe(
+        _ name: Notification.Name,
+        _ transform: @escaping (Notification) -> AudioCaptureEvent?
+    ) {
+        let currentSession = sessionID
+        let token = NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
+            guard let event = transform(note) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.sessionID == currentSession, self.machine.wantsRecording else { return }
+                self.handle(event)
+            }
+        }
+        observers.append(token)
+    }
+
+    private func registerObservers() {
+        removeObservers()
+
+        observe(AVAudioSession.interruptionNotification) { note in
+            AudioCaptureService.parseInterruption(note.userInfo)
+        }
+        observe(AVAudioSession.routeChangeNotification) { _ in
+            .routeChanged
+        }
+        observe(AVAudioSession.mediaServicesWereLostNotification) { _ in
+            .mediaServicesLost
+        }
+        observe(AVAudioSession.mediaServicesWereResetNotification) { _ in
+            .mediaServicesReset
+        }
+        observe(.AVAudioEngineConfigurationChange) { [weak self] note in
+            guard let sender = note.object as AnyObject? else { return nil }
+            // The engine identity is checked on the main thread below.
+            self?.enqueueConfigurationCheck(sender: sender)
+            return nil
+        }
+    }
+
+    private func enqueueConfigurationCheck(sender: AnyObject) {
+        let currentEngineID = ObjectIdentifier(sender)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.machine.wantsRecording,
+                  ObjectIdentifier(self.engine) == currentEngineID else { return }
+            self.handle(.engineConfigurationChanged)
+        }
+    }
+
+    private func removeObservers() {
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        observers.removeAll()
+    }
+
+    static func parseInterruption(_ userInfo: [AnyHashable: Any]?) -> AudioCaptureEvent? {
+        guard let raw = (userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return nil }
+        switch type {
+        case .began:
+            return .interruptionBegan
+        case .ended:
+            let optionsRaw = (userInfo?[AVAudioSessionInterruptionOptionKey] as? NSNumber)?.uintValue ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+            return .interruptionEnded(shouldResume: options.contains(.shouldResume))
+        @unknown default:
+            return nil
+        }
+    }
+
+    private func handle(_ event: AudioCaptureEvent) {
+        guard machine.wantsRecording else { return }
+
+        if event == .mediaServicesLost {
+            mediaServicesLost = true
+        }
+        if event == .mediaServicesReset {
+            mediaServicesLost = false
+        } else if mediaServicesLost {
+            return
+        }
+
+        let action = machine.handle(event)
+        switch action {
+        case .none:
+            break
+        case .pause:
+            pendingRecovery?.cancel()
+            pendingRecovery = nil
+            if mediaServicesLost {
+                invalidateTap()
+            } else {
+                tearDownGraph()
+            }
+            notify()
+        case .restart:
+            recoveryAttempts = 0
+            scheduleRestart(after: 0.1)
+            notify()
+        case .recreateEngine:
+            recoverAfterMediaReset()
+        case .checkEngine:
+            if event == .becameActive {
+                if machine.state == .recording && engineMatchesCurrentInput() {
+                    return
+                }
+                recoveryAttempts = 0
+                machine.markRecovering()
+                scheduleRestart(after: 0.1)
+            } else {
+                if machine.state == .recording && engineMatchesCurrentInput() {
+                    // Harmless route change (for example output-only); keep recording.
+                    return
+                }
+                if pendingRecovery != nil { return }
+                scheduleRestart(after: 0.15)
+            }
+        }
+    }
+
+    private func engineMatchesCurrentInput() -> Bool {
+        guard engine.isRunning, let installed = installedFormat else { return false }
+        let current = engine.inputNode.outputFormat(forBus: 0)
+        return current.sampleRate == installed.sampleRate && current.channelCount == installed.channelCount
+    }
+
+    private func recoverAfterMediaReset() {
+        pendingRecovery?.cancel()
+        pendingRecovery = nil
+        invalidateTap()
+        // All audio objects are invalid after a media services reset.
+        engine = AVAudioEngine()
+        installedFormat = nil
+        recoveryAttempts = 0
+        notify()
+        scheduleRestart(after: 0.2)
+    }
+
+    private func scheduleRestart(after delay: TimeInterval) {
+        pendingRecovery?.cancel()
+        let currentSession = sessionID
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingRecovery = nil
+            guard self.sessionID == currentSession,
+                  self.machine.wantsRecording,
+                  self.machine.state != .interrupted,
+                  !self.mediaServicesLost else { return }
+            self.restartEngine()
+        }
+        pendingRecovery = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func restartEngine() {
+        tearDownGraph()
+        do {
+            try activateAudioSession()
+            try installTapAndStartEngine()
+            recoveryAttempts = 0
+            machine.markRecording()
+            notify()
+        } catch {
+            tearDownGraph()
+            machine.markRecovering()
+            recoveryAttempts += 1
+            let delays: [TimeInterval] = [0.3, 0.7, 1.5, 3.0, 5.0]
+            if recoveryAttempts <= delays.count {
+                scheduleRestart(after: delays[recoveryAttempts - 1])
+                notify()
+            } else {
+                notify(message: "录音暂时无法恢复：\(error.localizedDescription)。已录制的内容仍会保留，可回到声记重试或停止并保存。")
+            }
+        }
+    }
+
+    private func notify(message: String? = nil) {
+        guard let callback = onStateChange else { return }
+        let current = machine.state
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { callback(current, message) }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { callback(current, message) }
+            }
+        }
     }
 }

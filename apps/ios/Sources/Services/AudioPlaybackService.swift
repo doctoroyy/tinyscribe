@@ -24,7 +24,10 @@ public final class AudioPlaybackService: NSObject, AVAudioPlayerDelegate {
     public func load(url: URL) {
         stop()
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
+            // Opening a saved transcript must not disable the microphone during a recording.
+            if !AudioCaptureService.isAnyRecordingActive {
+                try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
+            }
             try AVAudioSession.sharedInstance().setActive(true)
             let p = try AVAudioPlayer(contentsOf: url)
             p.enableRate = true

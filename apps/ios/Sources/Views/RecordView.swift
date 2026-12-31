@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct RecordView: View {
     let engine: TinyASREngine
@@ -21,6 +22,9 @@ struct RecordView: View {
     @State private var chunkQueue: AsyncStream<[Float]>.Continuation?
     @State private var consumerTask: Task<Void, Never>?
     @State private var postCorrectionTask: Task<Void, Never>?
+    @State private var recordingClock = RecordingClock()
+    @State private var captureState: AudioCaptureState = .idle
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack {
@@ -78,6 +82,10 @@ struct RecordView: View {
                 .padding(.horizontal)
 
                 autoCorrectionPill
+
+                if isRecording {
+                    recordingBackgroundStatus
+                }
 
                 // Live AI post-correction banner
                 if correctionService.isCorrecting {
@@ -152,7 +160,7 @@ struct RecordView: View {
                             }
                         }
                     }
-                    .disabled(isPreparing || !modelManager.isReady(for: modelManager.selectedLanguageCode))
+                    .disabled(isPreparing || (!isRecording && !modelManager.isReady(for: modelManager.selectedLanguageCode)))
                     .accessibilityLabel(isRecording ? "停止录制" : "开始录制")
 
                     Text(isRecording ? "点击停止并保存" : "实时语音转录")
@@ -177,7 +185,32 @@ struct RecordView: View {
                     openModelsTab: openModelsTab
                 )
             }
+            .onChange(of: scenePhase) { _, phase in
+                // Switching apps or locking the screen must not stop an active recording.
+                if phase == .active, isRecording {
+                    captureService.recoverIfNeeded()
+                    elapsedSeconds = recordingClock.elapsed()
+                }
+            }
         }
+    }
+
+    private var recordingBackgroundStatus: some View {
+        let message: String = {
+            switch captureState {
+            case .interrupted:
+                return "录音被系统中断，中断结束后将自动继续"
+            case .recovering:
+                return "正在恢复麦克风录音…"
+            case .recording, .idle:
+                return "正在录制，切换应用或锁屏后仍会继续录音和转写"
+            }
+        }()
+        return Label(message, systemImage: captureState == .recording ? "mic.fill" : "pause.circle")
+            .font(.caption)
+            .foregroundStyle(captureState == .recording ? Color.secondary : Color.orange)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal)
     }
 
     @ViewBuilder
@@ -338,6 +371,8 @@ struct RecordView: View {
                 },
                 onLevel: { level in
                     Task { @MainActor in
+                        // Keep capturing and transcribing, but avoid unnecessary waveform updates in background.
+                        guard UIApplication.shared.applicationState != .background else { return }
                         if levelHistory.count >= 32 { levelHistory.removeFirst() }
                         levelHistory.append(max(0.05, level))
                     }
@@ -345,12 +380,31 @@ struct RecordView: View {
             )
 
             isRecording = true
-            timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in
+            captureState = .recording
+            recordingClock = RecordingClock()
+            recordingClock.resume()
+            captureService.onStateChange = { state, message in
+                guard isRecording else { return }
+                captureState = state
+                if state == .recording {
+                    recordingClock.resume()
+                } else {
+                    recordingClock.pause()
+                }
+                elapsedSeconds = recordingClock.elapsed()
+                if let message { errorMessage = message }
+            }
+            // Do not disable the idle timer: locking the screen is supported.
+            let recordingTimer = Timer(timeInterval: 0.2, repeats: true) { _ in
                 Task { @MainActor in
-                    elapsedSeconds += 0.2
+                    guard isRecording else { return }
+                    elapsedSeconds = recordingClock.elapsed()
                 }
             }
+            RunLoop.main.add(recordingTimer, forMode: .common)
+            timer = recordingTimer
         } catch {
+            _ = await engine.finishLiveSession()
             errorMessage = error.localizedDescription
             chunkQueue?.finish()
             chunkQueue = nil
@@ -360,10 +414,18 @@ struct RecordView: View {
     }
 
     private func stopRecording() async {
+        guard isRecording else { return }
+        let saveLease = BackgroundTaskLease(name: "TinyScribe.FinalizeRecording")
+        defer { saveLease.end() }
+
         timer?.invalidate()
         timer = nil
+        recordingClock.pause()
+        elapsedSeconds = recordingClock.elapsed()
+        captureService.onStateChange = nil
         captureService.stop()
         isRecording = false
+        captureState = .idle
         isPreparing = true
         defer { isPreparing = false }
 
@@ -397,13 +459,13 @@ struct RecordView: View {
             words: finalWords
         )
         transcriptStore.save(record)
-
         // Optional automatic on-device LLM correction right after recording stops.
         if modelManager.autoCorrectionEnabled,
            !assembled.isEmpty,
            let llm = modelManager.activeLLMModel,
            let llmURL = modelManager.activeLLMModelURL {
             let mode = modelManager.defaultCorrectionMode
+            correctionService.adoptFinalizationLease(saveLease)
             let task = Task {
                 do {
                     let result = try await correctionService.correct(
@@ -424,6 +486,7 @@ struct RecordView: View {
             postCorrectionTask = task
             await task.value
             postCorrectionTask = nil
+            correctionService.adoptFinalizationLease(nil)
         }
 
         savedRecord = record

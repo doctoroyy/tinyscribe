@@ -131,7 +131,16 @@ cmd_audit() {
   bundle_id="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${info_plist}" 2>/dev/null || echo "MISSING")"
 
   [[ "${encrypt}" == "false" ]] || die "ITSAppUsesNonExemptEncryption must be false (got ${encrypt})"
-  echo "[Audit OK] ${bundle_id} v${version} (${build}), PrivacyInfo present, ITSAppUsesNonExemptEncryption=false"
+  python3 - "$info_plist" <<'PY' || die "UIBackgroundModes must include audio for background recording"
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as f:
+    info = plistlib.load(f)
+modes = info.get("UIBackgroundModes")
+sys.exit(0 if isinstance(modes, list) and "audio" in modes else 1)
+PY
+  echo "[Audit OK] ${bundle_id} v${version} (${build}), PrivacyInfo present, ITSAppUsesNonExemptEncryption=false, UIBackgroundModes=audio"
 }
 
 cmd_export() {

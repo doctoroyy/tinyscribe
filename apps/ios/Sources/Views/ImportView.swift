@@ -188,6 +188,7 @@ struct ImportView: View {
     }
 
     private func processImportedFile(_ sourceURL: URL) async {
+        let backgroundLease = BackgroundTaskLease(name: "TinyScribe.ImportTranscription")
         isProcessing = true
         progress = 0.02
         decodedPosition = 0
@@ -196,6 +197,7 @@ struct ImportView: View {
 
         let secured = sourceURL.startAccessingSecurityScopedResource()
         defer {
+            backgroundLease.end()
             if secured { sourceURL.stopAccessingSecurityScopedResource() }
             isProcessing = false
             activeTask = nil
@@ -259,6 +261,7 @@ struct ImportView: View {
                 words: words
             )
             transcriptStore.save(record)
+            backgroundLease.end()
 
             if willAutoCorrect,
                !record.fullText.isEmpty,
