@@ -68,28 +68,26 @@ jobs:
           bash apps/ios/scripts/ci_app_store.sh archive "${ARCHIVE_PATH}" "${DERIVED_PATH}" "${BUILD_NUMBER}" "${MARKETING_VERSION}"
           bash apps/ios/scripts/ci_app_store.sh audit "${ARCHIVE_PATH}"
 
-          cat > "${PLIST_PATH}" <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>destination</key>
-	<string>export</string>
-	<key>manageAppVersionAndBuildNumber</key>
-	<false/>
-	<key>method</key>
-	<string>release-testing</string>
-	<key>signingStyle</key>
-	<string>automatic</string>
-	<key>teamID</key>
-	<string>JM3HNWA799</string>
-	<key>stripSwiftSymbols</key>
-	<true/>
-	<key>thinning</key>
-	<string><none></string>
-</dict>
-</plist>
-EOF
+          sed 's/^[[:space:]]*//' > "${PLIST_PATH}" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>destination</key>
+          	<string>export</string>
+          	<key>manageAppVersionAndBuildNumber</key>
+          	<false/>
+          	<key>method</key>
+          	<string>release-testing</string>
+          	<key>signingStyle</key>
+          	<string>automatic</string>
+          	<key>teamID</key>
+          	<string>JM3HNWA799</string>
+          	<key>thinning</key>
+          	<string><none></string>
+          </dict>
+          </plist>
+          EOF
 
           APP_STORE_CONNECT_API_KEY_PATH="${KEY_PATH}" \
             bash apps/ios/scripts/ci_app_store.sh export "${ARCHIVE_PATH}" "${EXPORT_DIR}" "${PLIST_PATH}"
@@ -102,7 +100,7 @@ EOF
           APP="$(ls -d Payload/*.app | head -1)"
           echo "Bundle: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP}/Info.plist") $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP}/Info.plist") ($(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${APP}/Info.plist"))"
           codesign -dvv "${APP}" 2>&1 | grep -E 'Authority|Identifier|TeamIdentifier' || true
-security cms -D -i "${APP}/embedded.mobileprovision" > profile.plist
+          security cms -D -i "${APP}/embedded.mobileprovision" > profile.plist
           echo "Profile name: $(/usr/libexec/PlistBuddy -c 'Print :Name' profile.plist)"
           echo "Profile expiry: $(/usr/libexec/PlistBuddy -c 'Print :ExpirationDate' profile.plist)"
           echo "get-task-allow: $(/usr/libexec/PlistBuddy -c 'Print :Entitlements:get-task-allow' profile.plist || true)"
