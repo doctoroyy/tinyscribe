@@ -5,6 +5,10 @@ struct MainTabView: View {
     let modelManager: ModelManager
     let transcriptStore: TranscriptStore
     let correctionService: TranscriptCorrectionService
+    let vocabularyStore: CustomVocabularyStore
+    let promptStore: CustomPromptStore
+    let entitlementManager: EntitlementManager
+    let actionBus: AppActionBus
     @Binding var selectedTab: AppTab
 
     var body: some View {
@@ -14,6 +18,10 @@ struct MainTabView: View {
                 modelManager: modelManager,
                 transcriptStore: transcriptStore,
                 correctionService: correctionService,
+                vocabularyStore: vocabularyStore,
+                promptStore: promptStore,
+                entitlementManager: entitlementManager,
+                actionBus: actionBus,
                 openModelsTab: { selectedTab = .models }
             )
             .tabItem {
@@ -26,6 +34,10 @@ struct MainTabView: View {
                 modelManager: modelManager,
                 transcriptStore: transcriptStore,
                 correctionService: correctionService,
+                vocabularyStore: vocabularyStore,
+                promptStore: promptStore,
+                entitlementManager: entitlementManager,
+                actionBus: actionBus,
                 openModelsTab: { selectedTab = .models }
             )
             .tabItem {
@@ -37,6 +49,9 @@ struct MainTabView: View {
                 transcriptStore: transcriptStore,
                 modelManager: modelManager,
                 correctionService: correctionService,
+                vocabularyStore: vocabularyStore,
+                promptStore: promptStore,
+                entitlementManager: entitlementManager,
                 openModelsTab: { selectedTab = .models }
             )
             .tabItem {
@@ -46,7 +61,10 @@ struct MainTabView: View {
 
             ModelsView(
                 modelManager: modelManager,
-                correctionService: correctionService
+                correctionService: correctionService,
+                vocabularyStore: vocabularyStore,
+                promptStore: promptStore,
+                entitlementManager: entitlementManager
             )
             .tabItem {
                 Label("模型与设置", systemImage: "cpu")

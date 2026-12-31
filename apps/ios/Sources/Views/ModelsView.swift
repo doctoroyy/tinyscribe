@@ -3,94 +3,137 @@ import SwiftUI
 struct ModelsView: View {
     @Bindable var modelManager: ModelManager
     let correctionService: TranscriptCorrectionService
+    let vocabularyStore: CustomVocabularyStore
+    let promptStore: CustomPromptStore
+    @Bindable var entitlementManager: EntitlementManager
+
     @State private var searchText = ""
+    @State private var showPaywall = false
 
     private var filteredASRModels: [ASRModelSpec] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty { return ModelCatalog.allModels }
-        return ModelCatalog.allModels.filter { spec in
-            spec.displayNameZH.lowercased().contains(q)
-                || spec.displayNameEN.lowercased().contains(q)
-                || spec.id.lowercased().contains(q)
-                || spec.languages.contains { $0.lowercased().contains(q) }
+        guard !q.isEmpty else { return ModelCatalog.allModels }
+        return ModelCatalog.allModels.filter {
+            $0.displayNameZH.lowercased().contains(q)
+            || $0.displayNameEN.lowercased().contains(q)
+            || $0.languages.contains { $0.lowercased().contains(q) }
         }
     }
 
     var body: some View {
         NavigationStack {
             List {
-                // Storage & summary
+                // Pro membership & power-user tools
                 Section {
-                    HStack {
-                        Label("已占用本地空间", systemImage: "internaldrive")
-                        Spacer()
-                        Text(ByteCountFormatter.string(fromByteCount: modelManager.totalStorageBytes, countStyle: .file))
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
+                    Button {
+                        showPaywall = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: entitlementManager.isPro ? "checkmark.seal.fill" : "crown.fill")
+                                .font(.title2)
+                                .foregroundStyle(entitlementManager.isPro ? .green : .indigo)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(entitlementManager.isPro ? "声记 TinyScribe Pro 已解锁" : "升级声记 Pro（一次买断）")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text(
+                                    entitlementManager.isPro
+                                        ? "已畅享无限本地 AI 修正、自定义词库/提示词、SRT/JSON 与批量导入"
+                                        : "今日免费本地 AI 修正剩余 \(entitlementManager.remainingFreeCorrectionsToday)/\(entitlementManager.quotaTracker.dailyLimit) 次"
+                                )
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        }
                     }
-                    HStack {
-                        Label("语音模型 / 修正大模型", systemImage: "cpu")
-                        Spacer()
-                        Text("\(modelManager.installedModelIDs.count) 语种 · \(modelManager.installedLLMModelIDs.count) LLM")
-                            .foregroundStyle(.secondary)
+
+                    NavigationLink {
+                        VocabularyAndPromptsView(
+                            vocabularyStore: vocabularyStore,
+                            promptStore: promptStore,
+                            entitlementManager: entitlementManager,
+                            initialTab: .vocabulary
+                        )
+                    } label: {
+                        HStack {
+                            Label("自定义词库与替换规则", systemImage: "character.book.closed")
+                            Spacer()
+                            Text("\(vocabularyStore.activeEntries.count) 条")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    NavigationLink {
+                        VocabularyAndPromptsView(
+                            vocabularyStore: vocabularyStore,
+                            promptStore: promptStore,
+                            entitlementManager: entitlementManager,
+                            initialTab: .prompts
+                        )
+                    } label: {
+                        HStack {
+                            Label("自定义 AI 修正提示词", systemImage: "wand.and.stars")
+                            Spacer()
+                            Text("\(promptStore.prompts.count) 个")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if entitlementManager.canShowInternalTestingUnlock {
+                        Toggle(isOn: $entitlementManager.internalTestingProOverride) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("内测体验开关：临时解锁 Pro")
+                                    .font(.subheadline)
+                                Text("仅在 StoreKit 未返回正式商品的内测构建中可用")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .tint(.indigo)
                     }
                 } header: {
-                    Text("端侧引擎概览")
+                    Text("Pro 会员与进阶工具")
+                } footer: {
+                    Text("支持通过 iPhone 操作按钮、快捷指令或 Siri 触发「开始语音转写」，也可从苹果语音备忘录 / 文件直接分享导入。")
                 }
 
-                // On-device LLM models for ASR correction
+                // Local LLM correction section
                 Section {
-                    ForEach(LLMModelCatalog.allModels) { spec in
-                        LLMModelRowView(
-                            spec: spec,
-                            modelManager: modelManager,
-                            onDelete: {
-                                Task {
-                                    await correctionService.unloadModel()
-                                    modelManager.deleteLLMModel(spec)
-                                }
-                            }
-                        )
-                    }
+                    Toggle("录音 / 导入结束后自动 AI 修正", isOn: $modelManager.autoCorrectionEnabled)
 
-                    Toggle("录音/导入结束后自动 AI 修正", isOn: $modelManager.autoCorrectionEnabled)
-
-                    Picker("默认修正模式", selection: $modelManager.defaultCorrectionMode) {
+                    Picker("默认内置修正模式", selection: $modelManager.defaultCorrectionMode) {
                         ForEach(CorrectionMode.allCases) { mode in
                             Text(mode.titleZH).tag(mode)
                         }
                     }
 
-                    if modelManager.hasAnyLLMInstalled {
-                        Button(role: .none) {
-                            Task { await correctionService.unloadModel() }
-                        } label: {
-                            Label("立即释放大模型显存/内存", systemImage: "memorychip")
-                                .font(.subheadline)
+                    ForEach(LLMModelCatalog.allModels) { spec in
+                        LLMModelRowView(spec: spec, modelManager: modelManager) {
+                            Task {
+                                await correctionService.unloadModel()
+                                modelManager.deleteLLMModel(spec)
+                            }
                         }
                     }
                 } header: {
-                    Text("本地修正大模型 (LLM · llama.cpp)")
+                    Text("端侧本地修正大模型（llama.cpp）")
                 } footer: {
-                    Text("完全离线运行于 Metal GPU，专门修正语音转写中的同音错别字、标点与口语停顿，不会回答或改写你的原意。")
+                    Text("本地模型完全在 iPhone 端侧运行，支持同音字纠错、专有名词拼写、口语顺滑与摘要待办，不上传任何音频或文字。")
                 }
 
-                // TinyASR language packs
+                // ASR language models
                 Section {
                     ForEach(filteredASRModels) { spec in
                         ASRModelRowView(spec: spec, modelManager: modelManager)
-                            .swipeActions(edge: .trailing) {
-                                if modelManager.installedModelIDs.contains(spec.id) {
-                                    Button(role: .destructive) {
-                                        modelManager.deleteModel(spec)
-                                    } label: {
-                                        Label("删除", systemImage: "trash")
-                                    }
-                                }
-                            }
                     }
                 } header: {
-                    Text("TinyASR 语音识别语言包（\(ModelCatalog.allModels.count) 个）")
+                    Text("语音识别语言包（TinyASR）")
                 } footer: {
                     Text("首次下载任意语言包时会自动下载所需的 Silero VAD 语音活动检测与 TinyPar 智能分段组件。")
                 }
@@ -125,6 +168,9 @@ struct ModelsView: View {
             }
             .searchable(text: $searchText, prompt: "搜索语言包，如 中文 / en / 日语")
             .navigationTitle("模型与设置")
+            .sheet(isPresented: $showPaywall) {
+                PaywallView(entitlementManager: entitlementManager)
+            }
             .onAppear {
                 modelManager.refreshInstalledState()
             }

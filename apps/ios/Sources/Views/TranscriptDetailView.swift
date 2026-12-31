@@ -10,6 +10,9 @@ struct TranscriptDetailView: View {
     let transcriptStore: TranscriptStore
     @Bindable var modelManager: ModelManager
     let correctionService: TranscriptCorrectionService
+    let vocabularyStore: CustomVocabularyStore
+    let promptStore: CustomPromptStore
+    @Bindable var entitlementManager: EntitlementManager
     let openModelsTab: () -> Void
 
     @State private var record: TranscriptRecord
@@ -21,9 +24,14 @@ struct TranscriptDetailView: View {
 
     @State private var selectedTab: TranscriptViewTab
     @State private var selectedMode: CorrectionMode
+    @State private var selectedCustomPromptID: UUID?
     @State private var correctionTask: Task<Void, Never>?
+    @State private var summaryTask: Task<Void, Never>?
     @State private var correctionError: String?
     @State private var showNeedModelAlert = false
+    @State private var showToolsSheet = false
+    @State private var showPaywall = false
+    @State private var paywallFeature: ProFeature?
 
     private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
@@ -32,47 +40,47 @@ struct TranscriptDetailView: View {
         transcriptStore: TranscriptStore,
         modelManager: ModelManager,
         correctionService: TranscriptCorrectionService,
+        vocabularyStore: CustomVocabularyStore,
+        promptStore: CustomPromptStore,
+        entitlementManager: EntitlementManager,
         openModelsTab: @escaping () -> Void
     ) {
         self.transcriptStore = transcriptStore
         self.modelManager = modelManager
         self.correctionService = correctionService
+        self.vocabularyStore = vocabularyStore
+        self.promptStore = promptStore
+        self.entitlementManager = entitlementManager
         self.openModelsTab = openModelsTab
         self._record = State(initialValue: record)
         self._selectedTab = State(initialValue: record.hasCorrection ? .corrected : .raw)
         self._selectedMode = State(initialValue: record.correctionMode ?? modelManager.defaultCorrectionMode)
+        self._selectedCustomPromptID = State(initialValue: modelManager.selectedCustomPromptID)
+    }
+
+    private var activeCustomPrompt: CustomPrompt? {
+        guard entitlementManager.isPro, let id = selectedCustomPromptID else { return nil }
+        return promptStore.prompt(id: id)
+    }
+
+    private var activeStyleLabel: String {
+        activeCustomPrompt?.name ?? selectedMode.titleZH
+    }
+
+    private var activeStyleIcon: String {
+        activeCustomPrompt?.systemImage ?? selectedMode.systemImage
     }
 
     var body: some View {
         VStack(spacing: 0) {
             if isEditing {
-                Form {
-                    Section("标题") {
-                        TextField("转录标题", text: $record.title)
-                    }
-                    if record.hasCorrection {
-                        Section("AI 修正版正文") {
-                            TextEditor(text: Binding(
-                                get: { record.correctedText ?? "" },
-                                set: { record.correctedText = $0 }
-                            ))
-                            .frame(minHeight: 200)
-                        }
-                    }
-                    Section("原始转写正文") {
-                        TextEditor(text: $record.fullText)
-                            .frame(minHeight: 200)
-                    }
-                    Section("备注") {
-                        TextEditor(text: $record.notes)
-                            .frame(minHeight: 80)
-                    }
-                }
+                editForm
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         headerMeta
                         aiCorrectionCard
+                        summaryCard
 
                         if record.hasCorrection {
                             Picker("查看版本", selection: $selectedTab) {
@@ -112,67 +120,50 @@ struct TranscriptDetailView: View {
                 }
 
                 if !isEditing {
-                    Menu {
-                        if let corrected = record.correctedText, !corrected.isEmpty {
-                            Button {
-                                UIPasteboard.general.string = corrected
-                                flashCopied()
-                            } label: {
-                                Label("复制 AI 修正版", systemImage: "sparkles")
-                            }
-                        }
-
-                        Button {
-                            UIPasteboard.general.string = record.fullText
-                            flashCopied()
-                        } label: {
-                            Label("复制原始转写", systemImage: "doc.on.doc")
-                        }
-
-                        Divider()
-
-                        ForEach(ExportFormat.allCases) { format in
-                            Button {
-                                let preferCorrected = (selectedTab == .corrected && record.hasCorrection)
-                                if let url = try? TranscriptExporter.writeTemporaryFile(for: record, format: format, preferCorrected: preferCorrected) {
-                                    exportItemURL = url
-                                    showShareSheet = true
-                                }
-                            } label: {
-                                Label("导出为 \(format.rawValue)", systemImage: "square.and.arrow.up")
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                    }
+                    exportMenu
                 }
             }
         }
         .overlay(alignment: .top) {
             if copiedToast {
                 Text("已复制到剪贴板")
-                    .font(.subheadline.weight(.medium))
+                    .font(.caption.weight(.semibold))
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.top, 8)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .padding(.top, 10)
+                    .transition(.opacity)
             }
         }
         .sheet(isPresented: $showShareSheet) {
             if let url = exportItemURL {
-                ActivityView(activityItems: [url])
+                ActivityShareSheet(items: [url])
             }
+        }
+        .sheet(isPresented: $showToolsSheet) {
+            NavigationStack {
+                VocabularyAndPromptsView(
+                    vocabularyStore: vocabularyStore,
+                    promptStore: promptStore,
+                    entitlementManager: entitlementManager,
+                    initialTab: .prompts,
+                    isPresentedInSheet: true
+                )
+            }
+        }
+        .sheet(isPresented: $showPaywall) {
+            PaywallView(
+                entitlementManager: entitlementManager,
+                highlightFeature: paywallFeature
+            )
         }
         .alert("尚未下载本地大模型", isPresented: $showNeedModelAlert) {
-            Button("前往下载模型") {
-                openModelsTab()
-            }
+            Button("去下载") { openModelsTab() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("端侧 AI 转写修正需要先在「模型与设置」页下载一个本地 Qwen 模型（约 469 MB – 1.04 GB），之后完全离线可用。")
+            Text("请先在「模型与设置」页下载一个端侧本地大模型（推荐 Qwen2.5 1.5B），即可离线执行 AI 纠错与摘要。")
         }
-        .alert("AI 修正失败", isPresented: Binding(get: { correctionError != nil }, set: { if !$0 { correctionError = nil } })) {
+        .alert("AI 处理失败", isPresented: Binding(get: { correctionError != nil }, set: { if !$0 { correctionError = nil } })) {
             Button("确定", role: .cancel) {}
         } message: {
             Text(correctionError ?? "")
@@ -184,7 +175,100 @@ struct TranscriptDetailView: View {
         }
         .onDisappear {
             correctionTask?.cancel()
+            summaryTask?.cancel()
             playback.stop()
+        }
+    }
+
+    private var editForm: some View {
+        Form {
+            Section("标题") {
+                TextField("转录标题", text: $record.title)
+            }
+            if record.hasSummary {
+                Section("AI 摘要与待办") {
+                    TextEditor(text: Binding(
+                        get: { record.summaryText ?? "" },
+                        set: { record.summaryText = $0 }
+                    ))
+                    .frame(minHeight: 140)
+                }
+            }
+            if record.hasCorrection {
+                Section("AI 修正版正文") {
+                    TextEditor(text: Binding(
+                        get: { record.correctedText ?? "" },
+                        set: { record.correctedText = $0 }
+                    ))
+                    .frame(minHeight: 200)
+                }
+            }
+            Section("原始转写正文") {
+                TextEditor(text: $record.fullText)
+                    .frame(minHeight: 200)
+            }
+            Section("备注") {
+                TextEditor(text: $record.notes)
+                    .frame(minHeight: 80)
+            }
+        }
+    }
+
+    private var exportMenu: some View {
+        Menu {
+            if let corrected = record.correctedText, !corrected.isEmpty {
+                Button {
+                    UIPasteboard.general.string = corrected
+                    flashCopied()
+                } label: {
+                    Label("复制 AI 修正版", systemImage: "sparkles")
+                }
+            }
+
+            if let summary = record.summaryText, !summary.isEmpty {
+                Button {
+                    UIPasteboard.general.string = summary
+                    flashCopied()
+                } label: {
+                    Label("复制摘要与待办", systemImage: "list.bullet.rectangle.portrait")
+                }
+            }
+
+            Button {
+                UIPasteboard.general.string = record.fullText
+                flashCopied()
+            } label: {
+                Label("复制原始转写", systemImage: "doc.on.doc")
+            }
+
+            Divider()
+
+            ForEach(ExportFormat.allCases) { fmt in
+                let requiresPro = (fmt == .srt || fmt == .json)
+                Button {
+                    if requiresPro && !entitlementManager.hasAccess(to: .proExports) {
+                        paywallFeature = .proExports
+                        showPaywall = true
+                    } else {
+                        export(format: fmt)
+                    }
+                } label: {
+                    Label(
+                        requiresPro && !entitlementManager.isPro ? "导出 \(fmt.title) (Pro)" : "导出 \(fmt.title)",
+                        systemImage: requiresPro && !entitlementManager.isPro ? "lock.fill" : "square.and.arrow.up"
+                    )
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+    }
+
+    private func export(format: ExportFormat) {
+        let preferCorrected = (selectedTab == .corrected) && record.hasCorrection
+        if let url = try? TranscriptExporter.writeTemporaryFile(record: record, format: format, preferCorrected: preferCorrected) {
+            exportItemURL = url
+            showShareSheet = true
         }
     }
 
@@ -213,15 +297,14 @@ struct TranscriptDetailView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.indigo)
                 Spacer()
-                if let active = modelManager.activeLLMModel {
-                    Text(active.shortName)
+                Button {
+                    showToolsSheet = true
+                } label: {
+                    Label("词库/提示词", systemImage: "slider.horizontal.3")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("未安装模型")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
                 }
+                .buttonStyle(.plain)
+                .foregroundStyle(.indigo)
             }
 
             if correctionService.isCorrecting {
@@ -249,17 +332,37 @@ struct TranscriptDetailView: View {
             } else {
                 HStack(spacing: 10) {
                     Menu {
-                        ForEach(CorrectionMode.allCases) { mode in
-                            Button {
-                                selectedMode = mode
-                            } label: {
-                                Label(mode.titleZH, systemImage: mode.systemImage)
+                        Section("内置修正模式") {
+                            ForEach(CorrectionMode.allCases) { mode in
+                                Button {
+                                    selectedMode = mode
+                                    selectedCustomPromptID = nil
+                                } label: {
+                                    Label(mode.titleZH, systemImage: mode.systemImage)
+                                }
+                            }
+                        }
+
+                        if !promptStore.prompts.isEmpty {
+                            Section(entitlementManager.isPro ? "自定义提示词" : "自定义提示词 (Pro)") {
+                                ForEach(promptStore.prompts) { item in
+                                    Button {
+                                        if entitlementManager.isPro {
+                                            selectedCustomPromptID = item.id
+                                        } else {
+                                            paywallFeature = .customPrompts
+                                            showPaywall = true
+                                        }
+                                    } label: {
+                                        Label(item.name, systemImage: item.systemImage)
+                                    }
+                                }
                             }
                         }
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: selectedMode.systemImage)
-                            Text(selectedMode.titleZH)
+                            Image(systemName: activeStyleIcon)
+                            Text(activeStyleLabel)
                             Image(systemName: "chevron.up.chevron.down")
                                 .font(.caption2)
                         }
@@ -280,13 +383,89 @@ struct TranscriptDetailView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.indigo)
                     .controlSize(.small)
-                    .disabled(record.fullText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(correctionService.isSummarizing || record.fullText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
 
-                if let modelName = record.correctionModelName, let mode = record.correctionMode {
-                    HStack(spacing: 8) {
-                        Text("上次修正：\(modelName) · \(mode.titleZH)")
+                HStack(spacing: 8) {
+                    if let modelName = record.correctionModelName, let styleLabel = record.correctionStyleLabel {
+                        Text("上次：\(modelName) · \(styleLabel)")
                         if let sec = record.correctionLatencySeconds {
+                            Text("· \(String(format: "%.1fs", sec))")
+                        }
+                    } else if !entitlementManager.isPro {
+                        Text("免费额度剩余：今日 \(entitlementManager.remainingFreeCorrectionsToday)/\(entitlementManager.quotaTracker.dailyLimit) 次")
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var summaryCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("本地 AI 摘要与待办", systemImage: "list.bullet.rectangle.portrait")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.teal)
+                Spacer()
+                if correctionService.isSummarizing {
+                    Button("取消", role: .destructive) {
+                        summaryTask?.cancel()
+                    }
+                    .font(.caption.weight(.medium))
+                } else {
+                    if let summary = record.summaryText, !summary.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = summary
+                            flashCopied()
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+
+                    Button {
+                        startSummary()
+                    } label: {
+                        Label(record.hasSummary ? "重新生成" : "生成摘要与待办", systemImage: "text.badge.checkmark")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.teal)
+                    .controlSize(.small)
+                    .disabled(correctionService.isCorrecting || record.fullText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+
+            if correctionService.isSummarizing {
+                ProgressView(value: correctionService.progress)
+                Text(correctionService.statusMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if !correctionService.streamingPreview.isEmpty {
+                    Text(correctionService.streamingPreview)
+                        .font(.footnote)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+                }
+            } else if let summary = record.summaryText, !summary.isEmpty {
+                Text(summary)
+                    .font(.footnote)
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+                if let modelName = record.summaryModelName {
+                    HStack(spacing: 6) {
+                        Text("由 \(modelName) 本地生成")
+                        if let sec = record.summaryLatencySeconds {
                             Text("· \(String(format: "%.1fs", sec))")
                         }
                     }
@@ -318,8 +497,9 @@ struct TranscriptDetailView: View {
                 segmentRow(segment)
             }
         } else {
-            Text(record.fullText.isEmpty ? "（无识别文本）" : record.fullText)
+            Text(record.fullText.isEmpty ? "（无文本内容）" : record.fullText)
                 .font(.body)
+                .lineSpacing(5)
                 .textSelection(.enabled)
                 .padding()
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -330,14 +510,12 @@ struct TranscriptDetailView: View {
     private func segmentRow(_ segment: TranscriptSegment) -> some View {
         let isActive = playback.isPlaying && playback.currentTime >= segment.startTime && playback.currentTime <= segment.endTime + 0.3
         return Button {
-            playback.seek(to: segment.startTime, autoPlay: true)
-            if !playback.isPlaying {
-                playback.togglePlayPause()
-            }
+            playback.seek(to: segment.startTime)
+            if !playback.isPlaying { playback.togglePlay() }
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 Text("\(TranscriptExporter.formatClock(segment.startTime)) - \(TranscriptExporter.formatClock(segment.endTime))")
-                    .font(.caption.monospacedDigit())
+                    .font(.caption2.monospacedDigit())
                     .foregroundStyle(isActive ? Color.accentColor : .secondary)
                 Text(segment.text)
                     .font(.body)
@@ -345,10 +523,10 @@ struct TranscriptDetailView: View {
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(14)
+            .padding(12)
             .background(
-                isActive ? Color.accentColor.opacity(0.12) : Color(.secondarySystemGroupedBackground),
-                in: RoundedRectangle(cornerRadius: 14)
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(isActive ? Color.accentColor.opacity(0.12) : Color(.secondarySystemGroupedBackground))
             )
         }
         .buttonStyle(.plain)
@@ -356,69 +534,71 @@ struct TranscriptDetailView: View {
 
     private var audioPlayerBar: some View {
         VStack(spacing: 8) {
-            Divider()
-            HStack(spacing: 14) {
-                Button {
-                    playback.togglePlayPause()
-                } label: {
-                    Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 36))
-                }
-
-                VStack(spacing: 4) {
-                    Slider(
-                        value: Binding(
-                            get: { playback.currentTime },
-                            set: { playback.seek(to: $0, autoPlay: false) }
-                        ),
-                        in: 0...max(0.1, playback.duration)
-                    )
-                    HStack {
-                        Text(TranscriptExporter.formatClock(playback.currentTime))
-                        Spacer()
-                        Text(TranscriptExporter.formatClock(playback.duration))
-                    }
+            Slider(
+                value: Binding(
+                    get: { playback.currentTime },
+                    set: { playback.seek(to: $0) }
+                ),
+                in: 0...max(1, playback.duration)
+            )
+            HStack {
+                Text(TranscriptExporter.formatClock(playback.currentTime))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    playback.togglePlay()
+                } label: {
+                    Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.title)
                 }
-
+                Spacer()
                 Menu {
-                    ForEach(rates, id: \.self) { r in
-                        Button("\(String(format: "%.2g", r))x") {
-                            playback.playbackRate = r
+                    ForEach(rates, id: \.self) { rate in
+                        Button("\(String(format: "%.2gx", rate))") {
+                            playback.setRate(rate)
                         }
                     }
                 } label: {
-                    Text("\(String(format: "%.2g", playback.playbackRate))x")
-                        .font(.caption.weight(.semibold).monospacedDigit())
+                    Text("\(String(format: "%.2gx", playback.playbackRate))")
+                        .font(.caption.weight(.semibold))
                         .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Color(.tertiarySystemFill), in: Capsule())
+                        .padding(.vertical, 4)
+                        .background(Color(.tertiarySystemGroupedBackground), in: Capsule())
                 }
             }
-            .padding(.horizontal)
-            .padding(.bottom, 10)
         }
+        .padding(.horizontal)
+        .padding(.vertical, 10)
         .background(.bar)
     }
 
     private func startCorrection() {
-        guard let llm = modelManager.activeLLMModel, let url = modelManager.activeLLMModelURL else {
+        guard let llm = modelManager.activeLLMModel, let llmURL = modelManager.activeLLMModelURL else {
             showNeedModelAlert = true
             return
         }
-        let rawText = record.fullText
-        let mode = selectedMode
+        guard entitlementManager.hasAccess(to: .unlimitedCorrections) else {
+            paywallFeature = .unlimitedCorrections
+            showPaywall = true
+            return
+        }
 
         correctionTask?.cancel()
+        let mode = selectedMode
+        let custom = activeCustomPrompt
+        let vocab = entitlementManager.isPro ? vocabularyStore : nil
         correctionTask = Task {
             do {
                 let result = try await correctionService.correct(
-                    text: rawText,
+                    text: record.fullText,
                     mode: mode,
                     model: llm,
-                    modelURL: url
+                    modelURL: llmURL,
+                    customPrompt: custom,
+                    vocabulary: vocab
                 )
+                entitlementManager.consumeCorrectionQuotaIfNeeded()
                 record.applyCorrection(result)
                 transcriptStore.save(record)
                 selectedTab = .corrected
@@ -429,13 +609,44 @@ struct TranscriptDetailView: View {
             }
         }
     }
+
+    private func startSummary() {
+        guard let llm = modelManager.activeLLMModel, let llmURL = modelManager.activeLLMModelURL else {
+            showNeedModelAlert = true
+            return
+        }
+        guard entitlementManager.hasAccess(to: .unlimitedCorrections) else {
+            paywallFeature = .unlimitedCorrections
+            showPaywall = true
+            return
+        }
+
+        summaryTask?.cancel()
+        let sourceText = (record.correctedText?.isEmpty == false) ? (record.correctedText ?? record.fullText) : record.fullText
+        summaryTask = Task {
+            do {
+                let result = try await correctionService.summarize(
+                    text: sourceText,
+                    model: llm,
+                    modelURL: llmURL
+                )
+                entitlementManager.consumeCorrectionQuotaIfNeeded()
+                record.applySummary(result)
+                transcriptStore.save(record)
+            } catch is CancellationError {
+                return
+            } catch {
+                correctionError = error.localizedDescription
+            }
+        }
+    }
 }
 
-private struct ActivityView: UIViewControllerRepresentable {
-    let activityItems: [Any]
+private struct ActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}

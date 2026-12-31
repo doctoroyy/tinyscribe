@@ -4,6 +4,9 @@ struct LibraryView: View {
     let transcriptStore: TranscriptStore
     let modelManager: ModelManager
     let correctionService: TranscriptCorrectionService
+    let vocabularyStore: CustomVocabularyStore
+    let promptStore: CustomPromptStore
+    let entitlementManager: EntitlementManager
     let openModelsTab: () -> Void
     @State private var searchText = ""
 
@@ -29,6 +32,9 @@ struct LibraryView: View {
                                     transcriptStore: transcriptStore,
                                     modelManager: modelManager,
                                     correctionService: correctionService,
+                                    vocabularyStore: vocabularyStore,
+                                    promptStore: promptStore,
+                                    entitlementManager: entitlementManager,
                                     openModelsTab: openModelsTab
                                 )
                             } label: {
@@ -75,6 +81,14 @@ private struct TranscriptRowView: View {
                     .font(.headline)
                     .lineLimit(1)
                 Spacer()
+                if record.hasSummary {
+                    Label("摘要", systemImage: "list.bullet.rectangle.portrait")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.teal.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.teal)
+                }
                 if record.hasCorrection {
                     Label("AI 修正", systemImage: "sparkles")
                         .font(.caption2.weight(.semibold))

@@ -6,6 +6,10 @@ struct RecordView: View {
     @Bindable var modelManager: ModelManager
     let transcriptStore: TranscriptStore
     let correctionService: TranscriptCorrectionService
+    let vocabularyStore: CustomVocabularyStore
+    let promptStore: CustomPromptStore
+    @Bindable var entitlementManager: EntitlementManager
+    let actionBus: AppActionBus
     let openModelsTab: () -> Void
 
     @State private var captureService = AudioCaptureService()
@@ -24,7 +28,19 @@ struct RecordView: View {
     @State private var postCorrectionTask: Task<Void, Never>?
     @State private var recordingClock = RecordingClock()
     @State private var captureState: AudioCaptureState = .idle
+    @State private var showToolsSheet = false
+    @State private var showPaywall = false
+    @State private var paywallFeature: ProFeature?
     @Environment(\.scenePhase) private var scenePhase
+
+    private var activeCustomPrompt: CustomPrompt? {
+        guard entitlementManager.isPro, let id = modelManager.selectedCustomPromptID else { return nil }
+        return promptStore.prompt(id: id)
+    }
+
+    private var activeCorrectionLabel: String {
+        activeCustomPrompt?.name ?? modelManager.defaultCorrectionMode.titleZH
+    }
 
     var body: some View {
         NavigationStack {
@@ -87,35 +103,28 @@ struct RecordView: View {
                     recordingBackgroundStatus
                 }
 
-                // Live AI post-correction banner
                 if correctionService.isCorrecting {
-                    correctionProgressBanner
+                    postCorrectionBanner
                 }
 
-                // Live transcript canvas
+                // Live transcript display
                 ScrollViewReader { proxy in
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 8) {
                             if committedWords.isEmpty && partialWords.isEmpty {
-                                VStack(spacing: 12) {
-                                    Image(systemName: "waveform.and.mic")
-                                        .font(.system(size: 44))
-                                        .foregroundStyle(.secondary.opacity(0.5))
-                                    Text(isRecording ? "正在聆听，请开始说话…" : "点击下方按钮开始实时离线语音转录")
-                                        .font(.body)
-                                        .foregroundStyle(.secondary)
-                                        .multilineTextAlignment(.center)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.top, 72)
+                                Text(isRecording ? "正在聆听，请开始说话…" : "点击下方按钮开始端侧离线实时语音转录\n所有语音数据均在本地处理，不上传云端")
+                                    .font(.body)
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.top, 24)
                             } else {
                                 liveTranscriptText
                                     .font(.title3)
                                     .lineSpacing(6)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .textSelection(.enabled)
-                                Color.clear.frame(height: 1).id("bottom")
                             }
+                            Color.clear.frame(height: 1).id("bottom")
                         }
                         .padding()
                     }
@@ -171,10 +180,37 @@ struct RecordView: View {
             }
             .navigationTitle("声记 TinyScribe")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showToolsSheet = true
+                    } label: {
+                        Image(systemName: "character.book.closed")
+                    }
+                    .accessibilityLabel("词库与提示词")
+                }
+            }
             .alert("提示", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
                 Button("确定", role: .cancel) {}
             } message: {
                 Text(errorMessage ?? "")
+            }
+            .sheet(isPresented: $showToolsSheet) {
+                NavigationStack {
+                    VocabularyAndPromptsView(
+                        vocabularyStore: vocabularyStore,
+                        promptStore: promptStore,
+                        entitlementManager: entitlementManager,
+                        initialTab: .vocabulary,
+                        isPresentedInSheet: true
+                    )
+                }
+            }
+            .sheet(isPresented: $showPaywall) {
+                PaywallView(
+                    entitlementManager: entitlementManager,
+                    highlightFeature: paywallFeature
+                )
             }
             .navigationDestination(item: $savedRecord) { record in
                 TranscriptDetailView(
@@ -182,17 +218,131 @@ struct RecordView: View {
                     transcriptStore: transcriptStore,
                     modelManager: modelManager,
                     correctionService: correctionService,
+                    vocabularyStore: vocabularyStore,
+                    promptStore: promptStore,
+                    entitlementManager: entitlementManager,
                     openModelsTab: openModelsTab
                 )
             }
             .onChange(of: scenePhase) { _, phase in
-                // Switching apps or locking the screen must not stop an active recording.
                 if phase == .active, isRecording {
                     captureService.recoverIfNeeded()
                     elapsedSeconds = recordingClock.elapsed()
                 }
             }
+            .onAppear {
+                consumePendingIntentIfNeeded()
+            }
+            .onChange(of: actionBus.pendingStartRecordingToken) { _, _ in
+                consumePendingIntentIfNeeded()
+            }
         }
+    }
+
+    private func consumePendingIntentIfNeeded() {
+        guard let token = actionBus.pendingStartRecordingToken else { return }
+        actionBus.consumeStartRecordingToken(token)
+        guard !isRecording, !isPreparing else { return }
+        Task { await startRecording() }
+    }
+
+    private var autoCorrectionPill: some View {
+        HStack(spacing: 8) {
+            if let llm = modelManager.activeLLMModel {
+                Button {
+                    modelManager.autoCorrectionEnabled.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: modelManager.autoCorrectionEnabled ? "sparkles" : "sparkles.rectangle.stack")
+                        Text(modelManager.autoCorrectionEnabled ? "自动 AI 修正" : "已关自动修正")
+                            .font(.caption.weight(.medium))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        (modelManager.autoCorrectionEnabled ? Color.indigo : Color.secondary).opacity(0.14),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(modelManager.autoCorrectionEnabled ? .indigo : .secondary)
+                }
+                .buttonStyle(.plain)
+
+                Menu {
+                    Section("内置修正模式") {
+                        ForEach(CorrectionMode.allCases) { mode in
+                            Button {
+                                modelManager.defaultCorrectionMode = mode
+                                modelManager.selectedCustomPromptID = nil
+                            } label: {
+                                Label(mode.titleZH, systemImage: mode.systemImage)
+                            }
+                        }
+                    }
+
+                    if !promptStore.prompts.isEmpty {
+                        Section(entitlementManager.isPro ? "自定义提示词" : "自定义提示词 (Pro)") {
+                            ForEach(promptStore.prompts) { item in
+                                Button {
+                                    if entitlementManager.isPro {
+                                        modelManager.selectedCustomPromptID = item.id
+                                    } else {
+                                        paywallFeature = .customPrompts
+                                        showPaywall = true
+                                    }
+                                } label: {
+                                    Label(item.name, systemImage: item.systemImage)
+                                }
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    Button {
+                        showToolsSheet = true
+                    } label: {
+                        Label("管理词库与提示词…", systemImage: "slider.horizontal.3")
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(activeCorrectionLabel)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                    }
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+                }
+
+                Spacer()
+
+                Text(llm.shortName)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                Button {
+                    openModelsTab()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(.indigo)
+                        Text("下载本地大模型，开启 AI 转写纠错")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text("去下载")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.indigo)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.indigo.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal)
     }
 
     private var recordingBackgroundStatus: some View {
@@ -203,60 +353,30 @@ struct RecordView: View {
             case .recovering:
                 return "正在恢复麦克风录音…"
             case .recording, .idle:
-                return "正在录制，切换应用或锁屏后仍会继续录音和转写"
+                return "支持切后台与锁屏持续录音转写"
             }
         }()
-        return Label(message, systemImage: captureState == .recording ? "mic.fill" : "pause.circle")
-            .font(.caption)
-            .foregroundStyle(captureState == .recording ? Color.secondary : Color.orange)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal)
-    }
-
-    @ViewBuilder
-    private var autoCorrectionPill: some View {
-        HStack {
-            if let llm = modelManager.activeLLMModel {
-                Button {
-                    modelManager.autoCorrectionEnabled.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "sparkles")
-                        Text(modelManager.autoCorrectionEnabled ? "录音后自动修正：\(llm.shortName)" : "录音后自动修正：已关闭")
-                            .lineLimit(1)
-                    }
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(
-                        modelManager.autoCorrectionEnabled ? Color.indigo.opacity(0.16) : Color(.tertiarySystemFill),
-                        in: Capsule()
-                    )
-                    .foregroundStyle(modelManager.autoCorrectionEnabled ? Color.indigo : Color.secondary)
-                }
-                .buttonStyle(.plain)
-                .disabled(isRecording || isPreparing || correctionService.isCorrecting)
-            } else {
-                Button {
-                    openModelsTab()
-                } label: {
-                    Label("下载本地 Qwen 模型开启 AI 修正", systemImage: "sparkles")
-                        .font(.caption.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .tint(.indigo)
-                .controlSize(.small)
-            }
+        return HStack(spacing: 6) {
+            Image(systemName: captureState == .interrupted ? "pause.circle.fill" : "waveform.circle.fill")
+                .foregroundStyle(captureState == .interrupted ? .orange : .red)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Spacer()
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
         .padding(.horizontal)
     }
 
-    private var correctionProgressBanner: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private var postCorrectionBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Label(correctionService.statusMessage, systemImage: "sparkles")
-                    .font(.subheadline.weight(.medium))
+                ProgressView()
+                    .scaleEffect(0.8)
+                Text(correctionService.statusMessage)
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(.indigo)
                 Spacer()
                 Button("跳过") {
@@ -339,11 +459,12 @@ struct RecordView: View {
                 vadURL: modelManager.vadURL,
                 paraURL: paraURL
             )
+            let bias = modelManager.contextBias(incorporating: vocabularyStore, isPro: entitlementManager.isPro)
             try await engine.startLiveSession(
                 language: lang,
                 beam: UInt32(modelManager.beamWidth),
                 lowCPU: false,
-                context: modelManager.currentContextBias
+                context: bias
             )
 
             let (fileName, fileURL) = transcriptStore.newRecordingURL(extension: "m4a")
@@ -371,7 +492,6 @@ struct RecordView: View {
                 },
                 onLevel: { level in
                     Task { @MainActor in
-                        // Keep capturing and transcribing, but avoid unnecessary waveform updates in background.
                         guard UIApplication.shared.applicationState != .background else { return }
                         if levelHistory.count >= 32 { levelHistory.removeFirst() }
                         levelHistory.append(max(0.05, level))
@@ -394,7 +514,6 @@ struct RecordView: View {
                 elapsedSeconds = recordingClock.elapsed()
                 if let message { errorMessage = message }
             }
-            // Do not disable the idle timer: locking the screen is supported.
             let recordingTimer = Timer(timeInterval: 0.2, repeats: true) { _ in
                 Task { @MainActor in
                     guard isRecording else { return }
@@ -459,34 +578,43 @@ struct RecordView: View {
             words: finalWords
         )
         transcriptStore.save(record)
+
         // Optional automatic on-device LLM correction right after recording stops.
         if modelManager.autoCorrectionEnabled,
            !assembled.isEmpty,
            let llm = modelManager.activeLLMModel,
            let llmURL = modelManager.activeLLMModelURL {
-            let mode = modelManager.defaultCorrectionMode
-            correctionService.adoptFinalizationLease(saveLease)
-            let task = Task {
-                do {
-                    let result = try await correctionService.correct(
-                        text: assembled,
-                        mode: mode,
-                        model: llm,
-                        modelURL: llmURL
-                    )
-                    record.applyCorrection(result)
-                    transcriptStore.save(record)
-                } catch is CancellationError {
-                    // User skipped correction; the raw record is already saved.
-                } catch {
-                    // Keep the raw record intact even if the LLM fails.
-                    errorMessage = "原始转写已保存，但 AI 自动修正失败：\(error.localizedDescription)"
+            if entitlementManager.hasAccess(to: .unlimitedCorrections) {
+                let mode = modelManager.defaultCorrectionMode
+                let custom = activeCustomPrompt
+                let vocab = entitlementManager.isPro ? vocabularyStore : nil
+                correctionService.adoptFinalizationLease(saveLease)
+                let task = Task {
+                    do {
+                        let result = try await correctionService.correct(
+                            text: assembled,
+                            mode: mode,
+                            model: llm,
+                            modelURL: llmURL,
+                            customPrompt: custom,
+                            vocabulary: vocab
+                        )
+                        entitlementManager.consumeCorrectionQuotaIfNeeded()
+                        record.applyCorrection(result)
+                        transcriptStore.save(record)
+                    } catch is CancellationError {
+                        // User skipped correction; raw record is already saved.
+                    } catch {
+                        errorMessage = "原始转写已保存，但 AI 自动修正失败：\(error.localizedDescription)"
+                    }
                 }
+                postCorrectionTask = task
+                await task.value
+                postCorrectionTask = nil
+                correctionService.adoptFinalizationLease(nil)
+            } else {
+                errorMessage = "原始转写已保存。今日免费本地 AI 修正次数（\(entitlementManager.quotaTracker.dailyLimit) 次）已用完，升级 Pro 可无限次修正。"
             }
-            postCorrectionTask = task
-            await task.value
-            postCorrectionTask = nil
-            correctionService.adoptFinalizationLease(nil)
         }
 
         savedRecord = record

@@ -45,6 +45,15 @@ public final class ModelManager {
     public var defaultCorrectionMode: CorrectionMode {
         didSet { UserDefaults.standard.set(defaultCorrectionMode.rawValue, forKey: "tinyscribe.defaultCorrectionMode") }
     }
+    public var selectedCustomPromptID: UUID? {
+        didSet {
+            if let id = selectedCustomPromptID {
+                UserDefaults.standard.set(id.uuidString, forKey: "tinyscribe.selectedCustomPromptID")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "tinyscribe.selectedCustomPromptID")
+            }
+        }
+    }
 
     private var activeTasks: [String: Task<Void, Never>] = [:]
 
@@ -84,11 +93,26 @@ public final class ModelManager {
             self.defaultCorrectionMode = .lightFix
         }
 
+        if let rawPromptID = UserDefaults.standard.string(forKey: "tinyscribe.selectedCustomPromptID"),
+           let parsedPromptID = UUID(uuidString: rawPromptID) {
+            self.selectedCustomPromptID = parsedPromptID
+        } else {
+            self.selectedCustomPromptID = nil
+        }
+
         refreshInstalledState()
     }
 
     public var currentContextBias: ContextBiasing {
         ContextBiasing(title: contextBiasTitle, description: contextBiasNotes, caption: "", score: 1.5)
+    }
+
+    public func contextBias(incorporating vocabulary: CustomVocabularyStore?, isPro: Bool) -> ContextBiasing {
+        guard isPro, let vocab = vocabulary else { return currentContextBias }
+        let biasTerms = vocab.asrBiasString
+        guard !biasTerms.isEmpty else { return currentContextBias }
+        let mergedNotes = contextBiasNotes.isEmpty ? biasTerms : "\(contextBiasNotes)、\(biasTerms)"
+        return ContextBiasing(title: contextBiasTitle, description: mergedNotes, caption: "", score: 1.8)
     }
 
     public func localURL(for fileName: String) -> URL {

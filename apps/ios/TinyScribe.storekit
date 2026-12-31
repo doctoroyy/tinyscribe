@@ -1,0 +1,71 @@
+{
+  "identifier": "E8A9B2C1-4D5E-4F6A-8B7C-1234567890AB",
+  "type": "Configuration",
+  "version": {
+    "major": 3,
+    "minor": 0
+  },
+  "settings": {
+    "_failTransactionsEnabled": false,
+    "_locale": "zh_CN",
+    "_storefront": "CHN",
+    "_storeKitErrors": []
+  },
+  "products": [
+    {
+      "displayPrice": "29.99",
+      "familyShareable": true,
+      "internalID": "6854506101001",
+      "localizations": [
+        {
+          "description": "一次买断，永久解锁无限本地 AI 修正与摘要、自定义词库、自定义提示词、SRT/JSON 导出与批量导入。",
+          "displayName": "声记 TinyScribe Pro（永久买断）",
+          "locale": "zh_Hans"
+        },
+        {
+          "description": "One-time purchase unlocking unlimited on-device AI correction & summary, custom vocabulary, custom prompts, SRT/JSON export, and batch import.",
+          "displayName": "TinyScribe Pro (Lifetime)",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "com.doctoroyy.tinyscribe.pro.lifetime",
+      "referenceName": "TinyScribe Pro Lifetime",
+      "type": "NonConsumable"
+    }
+  ],
+  "subscriptionGroups": [
+    {
+      "id": "21500001",
+      "localizations": [],
+      "name": "TinyScribe Pro",
+      "subscriptions": [
+        {
+          "adHocOffers": [],
+          "codeOffers": [],
+          "displayPrice": "9.99",
+          "familyShareable": true,
+          "groupNumber": 1,
+          "internalID": "6854506101002",
+          "introductoryOffer": null,
+          "localizations": [
+            {
+              "description": "按年订阅解锁全部 Pro 功能，可随时取消。",
+              "displayName": "声记 TinyScribe Pro（按年）",
+              "locale": "zh_Hans"
+            },
+            {
+              "description": "Annual subscription unlocking all Pro features. Cancel anytime.",
+              "displayName": "TinyScribe Pro (Annual)",
+              "locale": "en_US"
+            }
+          ],
+          "productID": "com.doctoroyy.tinyscribe.pro.annual",
+          "recurringSubscriptionPeriod": "P1Y",
+          "referenceName": "TinyScribe Pro Annual",
+          "subscriptionGroupID": "21500001",
+          "type": "RecurringSubscription"
+        }
+      ]
+    }
+  ]
+}

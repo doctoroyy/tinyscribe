@@ -68,14 +68,34 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
     // On-device LLM post-processing / correction metadata (optional for v1.0.0 backward compatibility)
     public var correctedText: String?
     public var correctionMode: CorrectionMode?
+    public var customPromptName: String?
     public var correctionModelID: String?
     public var correctionModelName: String?
     public var correctedAt: Date?
     public var correctionLatencySeconds: Double?
 
+    // On-device LLM summary & action items metadata (optional for v1.0.0/v1.1.x backward compatibility)
+    public var summaryText: String?
+    public var summaryModelID: String?
+    public var summaryModelName: String?
+    public var summarizedAt: Date?
+    public var summaryLatencySeconds: Double?
+
     public var hasCorrection: Bool {
         guard let c = correctedText?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
         return !c.isEmpty
+    }
+
+    public var hasSummary: Bool {
+        guard let s = summaryText?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return !s.isEmpty
+    }
+
+    public var correctionStyleLabel: String? {
+        if let custom = customPromptName, !custom.isEmpty {
+            return custom
+        }
+        return correctionMode?.titleZH
     }
 
     public init(
@@ -94,10 +114,16 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
         isPinned: Bool = false,
         correctedText: String? = nil,
         correctionMode: CorrectionMode? = nil,
+        customPromptName: String? = nil,
         correctionModelID: String? = nil,
         correctionModelName: String? = nil,
         correctedAt: Date? = nil,
-        correctionLatencySeconds: Double? = nil
+        correctionLatencySeconds: Double? = nil,
+        summaryText: String? = nil,
+        summaryModelID: String? = nil,
+        summaryModelName: String? = nil,
+        summarizedAt: Date? = nil,
+        summaryLatencySeconds: Double? = nil
     ) {
         self.id = id
         self.title = title
@@ -114,17 +140,24 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
         self.isPinned = isPinned
         self.correctedText = correctedText
         self.correctionMode = correctionMode
+        self.customPromptName = customPromptName
         self.correctionModelID = correctionModelID
         self.correctionModelName = correctionModelName
         self.correctedAt = correctedAt
         self.correctionLatencySeconds = correctionLatencySeconds
+        self.summaryText = summaryText
+        self.summaryModelID = summaryModelID
+        self.summaryModelName = summaryModelName
+        self.summarizedAt = summarizedAt
+        self.summaryLatencySeconds = summaryLatencySeconds
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, createdAt, updatedAt, duration, languageCode, sourceType
         case audioFileName, words, segments, fullText, notes, isPinned
-        case correctedText, correctionMode, correctionModelID, correctionModelName
+        case correctedText, correctionMode, customPromptName, correctionModelID, correctionModelName
         case correctedAt, correctionLatencySeconds
+        case summaryText, summaryModelID, summaryModelName, summarizedAt, summaryLatencySeconds
     }
 
     public init(from decoder: Decoder) throws {
@@ -144,19 +177,35 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
         self.isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         self.correctedText = try c.decodeIfPresent(String.self, forKey: .correctedText)
         self.correctionMode = try c.decodeIfPresent(CorrectionMode.self, forKey: .correctionMode)
+        self.customPromptName = try c.decodeIfPresent(String.self, forKey: .customPromptName)
         self.correctionModelID = try c.decodeIfPresent(String.self, forKey: .correctionModelID)
         self.correctionModelName = try c.decodeIfPresent(String.self, forKey: .correctionModelName)
         self.correctedAt = try c.decodeIfPresent(Date.self, forKey: .correctedAt)
         self.correctionLatencySeconds = try c.decodeIfPresent(Double.self, forKey: .correctionLatencySeconds)
+        self.summaryText = try c.decodeIfPresent(String.self, forKey: .summaryText)
+        self.summaryModelID = try c.decodeIfPresent(String.self, forKey: .summaryModelID)
+        self.summaryModelName = try c.decodeIfPresent(String.self, forKey: .summaryModelName)
+        self.summarizedAt = try c.decodeIfPresent(Date.self, forKey: .summarizedAt)
+        self.summaryLatencySeconds = try c.decodeIfPresent(Double.self, forKey: .summaryLatencySeconds)
     }
 
     public mutating func applyCorrection(_ result: CorrectionResult) {
         self.correctedText = result.correctedText
         self.correctionMode = result.mode
+        self.customPromptName = result.customPromptName
         self.correctionModelID = result.modelID
         self.correctionModelName = result.modelDisplayName
         self.correctedAt = result.completedAt
         self.correctionLatencySeconds = result.elapsedSeconds
+        self.updatedAt = Date()
+    }
+
+    public mutating func applySummary(_ result: SummaryResult) {
+        self.summaryText = result.summaryText
+        self.summaryModelID = result.modelID
+        self.summaryModelName = result.modelDisplayName
+        self.summarizedAt = result.completedAt
+        self.summaryLatencySeconds = result.elapsedSeconds
         self.updatedAt = Date()
     }
 }

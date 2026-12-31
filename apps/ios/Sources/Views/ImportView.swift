@@ -6,6 +6,10 @@ struct ImportView: View {
     @Bindable var modelManager: ModelManager
     let transcriptStore: TranscriptStore
     let correctionService: TranscriptCorrectionService
+    let vocabularyStore: CustomVocabularyStore
+    let promptStore: CustomPromptStore
+    @Bindable var entitlementManager: EntitlementManager
+    let actionBus: AppActionBus
     let openModelsTab: () -> Void
 
     @State private var showPicker = false
@@ -13,11 +17,15 @@ struct ImportView: View {
     @State private var isProcessing = false
     @State private var statusText = ""
     @State private var progress: Double = 0
+    @State private var batchIndex = 0
+    @State private var batchTotal = 0
     @State private var decodedPosition: Double = 0
     @State private var detectedLanguageInfo: String?
     @State private var errorMessage: String?
-    @State private var completedRecord: TranscriptRecord?
+    @State private var completedRecords: [TranscriptRecord] = []
     @State private var activeTask: Task<Void, Never>?
+    @State private var showPaywall = false
+    @State private var paywallFeature: ProFeature?
 
     private let supportedTypes: [UTType] = [.audio, .movie, .mpeg4Audio, .mp3, .wav, .mpeg4Movie, .quickTimeMovie]
 
@@ -30,6 +38,9 @@ struct ImportView: View {
                     } else {
                         optionsCard
                         importActionCard
+                        if !completedRecords.isEmpty {
+                            completedListCard
+                        }
                     }
                 }
                 .padding()
@@ -39,195 +50,283 @@ struct ImportView: View {
             .fileImporter(
                 isPresented: $showPicker,
                 allowedContentTypes: supportedTypes,
-                allowsMultipleSelection: false
+                allowsMultipleSelection: true
             ) { result in
-                switch result {
-                case .success(let urls):
-                    if let url = urls.first {
-                        activeTask = Task { await processImportedFile(url) }
-                    }
-                case .failure(let err):
-                    errorMessage = err.localizedDescription
-                }
+                handlePickedFiles(result)
+            }
+            .sheet(isPresented: $showPaywall) {
+                PaywallView(
+                    entitlementManager: entitlementManager,
+                    highlightFeature: paywallFeature
+                )
             }
             .alert("导入失败", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
                 Button("确定", role: .cancel) {}
             } message: {
                 Text(errorMessage ?? "")
             }
-            .navigationDestination(item: $completedRecord) { record in
-                TranscriptDetailView(
-                    record: record,
-                    transcriptStore: transcriptStore,
-                    modelManager: modelManager,
-                    correctionService: correctionService,
-                    openModelsTab: openModelsTab
-                )
+            .onAppear {
+                consumeIncomingSharedFilesIfNeeded()
             }
+            .onChange(of: actionBus.pendingImportURLs) { _, _ in
+                consumeIncomingSharedFilesIfNeeded()
+            }
+        }
+    }
+
+    private func handlePickedFiles(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard !urls.isEmpty else { return }
+            if urls.count > 1 && !entitlementManager.hasAccess(to: .batchImport) {
+                paywallFeature = .batchImport
+                showPaywall = true
+                return
+            }
+            startBatch(urls: urls, needsSecurityScope: true)
+        case .failure(let error):
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func consumeIncomingSharedFilesIfNeeded() {
+        let urls = actionBus.drainIncomingFiles()
+        guard !urls.isEmpty else { return }
+        if modelManager.installedLanguages.isEmpty {
+            errorMessage = "请先在「模型与设置」下载至少一个语音语言包，再导入音频。"
+            return
+        }
+        startBatch(urls: urls, needsSecurityScope: false)
+    }
+
+    private func startBatch(urls: [URL], needsSecurityScope: Bool) {
+        activeTask?.cancel()
+        activeTask = Task {
+            await processBatch(urls: urls, needsSecurityScope: needsSecurityScope)
         }
     }
 
     private var emptyModelCard: some View {
         VStack(spacing: 12) {
             Image(systemName: "arrow.down.circle.fill")
-                .font(.system(size: 40))
+                .font(.largeTitle)
                 .foregroundStyle(.blue)
-            Text("尚未安装语音模型")
+            Text("尚未安装离线语音模型")
                 .font(.headline)
-            Text("请先在「模型与设置」页下载至少一个语言模型。")
+            Text("请先下载至少一个语音语言包，即可离线导入本地音视频或苹果语音备忘录。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
             Button("前往下载模型") { openModelsTab() }
                 .buttonStyle(.borderedProminent)
         }
-        .padding(24)
         .frame(maxWidth: .infinity)
+        .padding(24)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
     }
 
     private var optionsCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("识别与修正设置")
+            Text("导入选项")
                 .font(.headline)
 
-            if modelManager.hasLID && modelManager.installedLanguages.count > 1 {
+            HStack {
+                Text("目标语言")
+                Spacer()
+                Picker("目标语言", selection: $modelManager.selectedLanguageCode) {
+                    ForEach(modelManager.installedLanguages, id: \.self) { code in
+                        Text(ModelCatalog.languageLabel(for: code)).tag(code)
+                    }
+                }
+                .labelsHidden()
+                .disabled(useAutoDetect || isProcessing)
+            }
+
+            if modelManager.hasLID {
                 Toggle("自动检测语种 (TinyLID)", isOn: $useAutoDetect)
                     .disabled(isProcessing)
             }
 
-            if !useAutoDetect {
-                Picker("识别语言", selection: $modelManager.selectedLanguageCode) {
-                    ForEach(modelManager.installedLanguages, id: \.self) { code in
-                        Text("\(ModelCatalog.languageLabel(for: code)) (\(code))").tag(code)
-                    }
-                }
-                .pickerStyle(.menu)
-                .disabled(isProcessing)
+            if modelManager.activeLLMModel != nil {
+                Toggle("导入完成后自动本地 AI 修正", isOn: $modelManager.autoCorrectionEnabled)
+                    .disabled(isProcessing)
             }
 
-            Divider()
-
-            llmOptionsSection
+            Text("提示：也支持在「语音备忘录」「文件」或微信中点击分享 → 打开方式 → 选择「声记」直接导入。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
-        .padding()
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
-    }
-
-    @ViewBuilder
-    private var llmOptionsSection: some View {
-        if let llm = modelManager.activeLLMModel {
-            Toggle("转录后自动 AI 修正（\(llm.shortName)）", isOn: $modelManager.autoCorrectionEnabled)
-                .disabled(isProcessing)
-            if modelManager.autoCorrectionEnabled {
-                Picker("修正模式", selection: $modelManager.defaultCorrectionMode) {
-                    ForEach(CorrectionMode.allCases) { mode in
-                        Text(mode.titleZH).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .disabled(isProcessing)
-            }
-        } else {
-            HStack {
-                Label("下载本地大模型可自动修正错别字", systemImage: "sparkles")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("去下载") { openModelsTab() }
-                    .font(.caption.weight(.semibold))
-            }
-        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
     }
 
     private var importActionCard: some View {
         VStack(spacing: 16) {
             if isProcessing {
-                ProgressView(value: progress)
-                    .progressViewStyle(.linear)
-                Text(statusText)
-                    .font(.subheadline.weight(.medium))
-                if decodedPosition > 0 && !correctionService.isCorrecting {
-                    Text("已转录至 \(TranscriptExporter.formatClock(decodedPosition))")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                VStack(spacing: 10) {
+                    if batchTotal > 1 {
+                        Text("正在处理第 \(batchIndex) / \(batchTotal) 个文件")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.indigo)
+                    }
+                    ProgressView(value: progress)
+                    HStack {
+                        Text(statusText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    if let langInfo = detectedLanguageInfo {
+                        Text(langInfo)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("取消导入", role: .destructive) {
+                        activeTask?.cancel()
+                        isProcessing = false
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                if let info = detectedLanguageInfo {
-                    Text(info)
-                        .font(.caption)
-                        .foregroundStyle(.blue)
-                }
-                Button("取消", role: .destructive) {
-                    activeTask?.cancel()
-                    isProcessing = false
-                }
-                .buttonStyle(.bordered)
             } else {
-                Image(systemName: "waveform.badge.plus")
-                    .font(.system(size: 46))
+                Image(systemName: "doc.badge.plus")
+                    .font(.system(size: 38))
                     .foregroundStyle(Color.accentColor)
-                Text("导入音频或视频文件")
-                    .font(.title3.weight(.semibold))
-                Text("支持 M4A、MP3、WAV、MP4、MOV 等常见格式，采用有界内存分段离线转录，长录音同样流畅。")
-                    .font(.footnote)
+
+                Text("支持 M4A / MP3 / WAV / MP4 / MOV")
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+
                 Button {
                     showPicker = true
                 } label: {
-                    Label("选择文件", systemImage: "folder.fill")
-                        .frame(maxWidth: .infinity)
+                    Label(
+                        entitlementManager.isPro ? "选择单个或多个音视频文件" : "选择音视频文件（Pro 支持批量）",
+                        systemImage: "folder.badge.plus"
+                    )
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.large)
             }
         }
-        .padding(24)
         .frame(maxWidth: .infinity)
+        .padding(20)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
     }
 
-    private func processImportedFile(_ sourceURL: URL) async {
-        let backgroundLease = BackgroundTaskLease(name: "TinyScribe.ImportTranscription")
-        isProcessing = true
-        progress = 0.02
-        decodedPosition = 0
-        detectedLanguageInfo = nil
-        statusText = "正在解码音频为 16 kHz PCM…"
+    private var completedListCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("本次已完成（\(completedRecords.count)）")
+                .font(.headline)
+            ForEach(completedRecords) { record in
+                NavigationLink {
+                    TranscriptDetailView(
+                        record: record,
+                        transcriptStore: transcriptStore,
+                        modelManager: modelManager,
+                        correctionService: correctionService,
+                        vocabularyStore: vocabularyStore,
+                        promptStore: promptStore,
+                        entitlementManager: entitlementManager,
+                        openModelsTab: openModelsTab
+                    )
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(record.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text("\(TranscriptExporter.formatClock(record.duration)) · \(ModelCatalog.languageLabel(for: record.languageCode))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.vertical, 6)
+                }
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+    }
 
-        let secured = sourceURL.startAccessingSecurityScopedResource()
+    private func processBatch(urls: [URL], needsSecurityScope: Bool) async {
+        isProcessing = true
+        completedRecords = []
+        batchTotal = urls.count
+        batchIndex = 0
+        progress = 0
+        errorMessage = nil
+        detectedLanguageInfo = nil
+        defer { isProcessing = false }
+
+        for (idx, url) in urls.enumerated() {
+            if Task.isCancelled { break }
+            batchIndex = idx + 1
+            let fileBaseProgress = Double(idx) / Double(max(1, urls.count))
+            let fileSpan = 1.0 / Double(max(1, urls.count))
+
+            if let record = await processSingleFile(
+                sourceURL: url,
+                needsSecurityScope: needsSecurityScope,
+                progressBase: fileBaseProgress,
+                progressSpan: fileSpan
+            ) {
+                completedRecords.append(record)
+            }
+        }
+        progress = 1.0
+        statusText = "全部导入完成"
+    }
+
+    private func processSingleFile(
+        sourceURL: URL,
+        needsSecurityScope: Bool,
+        progressBase: Double,
+        progressSpan: Double
+    ) async -> TranscriptRecord? {
+        let didAccess = needsSecurityScope ? sourceURL.startAccessingSecurityScopedResource() : false
+        let backgroundLease = BackgroundTaskLease(name: "TinyScribe.ImportFile")
         defer {
             backgroundLease.end()
-            if secured { sourceURL.stopAccessingSecurityScopedResource() }
-            isProcessing = false
-            activeTask = nil
+            if didAccess { sourceURL.stopAccessingSecurityScopedResource() }
         }
 
         do {
+            statusText = "正在解码音频：\(sourceURL.lastPathComponent)…"
+            progress = progressBase + progressSpan * 0.05
+
+            let decoded = try await AudioFileImporter.decodeTo16kMonoPCM(url: sourceURL)
+
+            // Copy original media into app storage so playback works later.
             let ext = sourceURL.pathExtension.isEmpty ? "m4a" : sourceURL.pathExtension
             let (savedName, savedURL) = transcriptStore.newRecordingURL(extension: ext)
             try? FileManager.default.copyItem(at: sourceURL, to: savedURL)
 
-            let decoded = try await AudioFileImporter.decodeTo16kMonoPCM(url: sourceURL)
-            try Task.checkCancellation()
-            progress = 0.12
-
             var targetLang = modelManager.selectedLanguageCode
-            if useAutoDetect && modelManager.hasLID && modelManager.installedLanguages.count > 1 {
+            if useAutoDetect && modelManager.hasLID {
                 statusText = "正在自动检测语种…"
-                try await engine.loadLanguageID(lidURL: modelManager.lidURL, vadURL: modelManager.hasVAD ? modelManager.vadURL : nil)
-                if let detected = await engine.detectLanguage(pcm16k: decoded.samples16k, candidates: modelManager.installedLanguages) {
+                if let detected = try? await engine.detectLanguage(pcm16k: decoded.samples16k, lidURL: modelManager.lidURL),
+                   modelManager.modelSpec(supporting: detected.language) != nil {
                     targetLang = detected.language
-                    let pct = Int((detected.probability * 100).rounded())
-                    detectedLanguageInfo = "检测到语种：\(ModelCatalog.languageLabel(for: targetLang)) (\(pct)%)"
+                    detectedLanguageInfo = "检测到语种：\(ModelCatalog.languageLabel(for: targetLang)) (\(Int(detected.confidence * 100))%)"
                 }
             }
 
             guard let spec = modelManager.modelSpec(supporting: targetLang), modelManager.hasVAD else {
-                throw TinyASRError.modelNotLoaded
+                errorMessage = "未找到 \(ModelCatalog.languageLabel(for: targetLang)) 的离线语言模型。"
+                return nil
             }
 
-            statusText = "正在加载 \(ModelCatalog.languageLabel(for: targetLang)) 模型…"
             let paraURL = (modelManager.autoParagraphEnabled && modelManager.hasPara) ? modelManager.paraURL : nil
             try await engine.loadModel(
                 asrURL: modelManager.modelURL(for: spec),
@@ -235,18 +334,21 @@ struct ImportView: View {
                 paraURL: paraURL
             )
 
-            let willAutoCorrect = modelManager.autoCorrectionEnabled && modelManager.activeLLMModel != nil
-            let asrWeight = willAutoCorrect ? 0.65 : 0.85
+            let canCorrect = modelManager.autoCorrectionEnabled
+                && modelManager.activeLLMModel != nil
+                && entitlementManager.hasAccess(to: .unlimitedCorrections)
+            let asrWeight = canCorrect ? 0.65 : 0.85
 
             statusText = "正在端侧离线转录…"
+            let bias = modelManager.contextBias(incorporating: vocabularyStore, isPro: entitlementManager.isPro)
             let words = try await engine.transcribeFile(
                 pcm16k: decoded.samples16k,
                 language: targetLang,
                 beam: UInt32(modelManager.beamWidth),
-                context: modelManager.currentContextBias
+                context: bias
             ) { fraction, pos in
                 Task { @MainActor in
-                    self.progress = 0.15 + asrWeight * fraction
+                    self.progress = progressBase + progressSpan * (0.15 + asrWeight * fraction)
                     self.decodedPosition = pos
                 }
             }
@@ -263,29 +365,37 @@ struct ImportView: View {
             transcriptStore.save(record)
             backgroundLease.end()
 
-            if willAutoCorrect,
+            if canCorrect,
                !record.fullText.isEmpty,
                let llm = modelManager.activeLLMModel,
                let llmURL = modelManager.activeLLMModelURL {
                 let mode = modelManager.defaultCorrectionMode
+                let customPrompt: CustomPrompt? = entitlementManager.isPro
+                    ? modelManager.selectedCustomPromptID.flatMap { promptStore.prompt(id: $0) }
+                    : nil
+                let vocab = entitlementManager.isPro ? vocabularyStore : nil
                 let result = try await correctionService.correct(
                     text: record.fullText,
                     mode: mode,
                     model: llm,
-                    modelURL: llmURL
+                    modelURL: llmURL,
+                    customPrompt: customPrompt,
+                    vocabulary: vocab
                 ) { frac, msg in
-                    self.progress = 0.80 + 0.20 * frac
+                    self.progress = progressBase + progressSpan * (0.80 + 0.20 * frac)
                     self.statusText = msg
                 }
+                entitlementManager.consumeCorrectionQuotaIfNeeded()
                 record.applyCorrection(result)
                 transcriptStore.save(record)
             }
 
-            completedRecord = record
+            return record
         } catch is CancellationError {
-            return
+            return nil
         } catch {
             errorMessage = error.localizedDescription
+            return nil
         }
     }
 }

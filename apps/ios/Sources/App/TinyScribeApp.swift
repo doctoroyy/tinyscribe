@@ -6,6 +6,10 @@ struct TinyScribeApp: App {
     @State private var modelManager = ModelManager()
     @State private var transcriptStore = TranscriptStore()
     @State private var correctionService = TranscriptCorrectionService()
+    @State private var vocabularyStore = CustomVocabularyStore()
+    @State private var promptStore = CustomPromptStore()
+    @State private var entitlementManager = EntitlementManager()
+    @State private var actionBus = AppActionBus.shared
     @State private var selectedTab: AppTab = .record
     private let engine = TinyASREngine()
 
@@ -21,6 +25,10 @@ struct TinyScribeApp: App {
                 modelManager: modelManager,
                 transcriptStore: transcriptStore,
                 correctionService: correctionService,
+                vocabularyStore: vocabularyStore,
+                promptStore: promptStore,
+                entitlementManager: entitlementManager,
+                actionBus: actionBus,
                 selectedTab: $selectedTab
             )
             .onChange(of: scenePhase) { _, phase in
@@ -36,6 +44,44 @@ struct TinyScribeApp: App {
                     break
                 }
             }
+            .onChange(of: actionBus.pendingStartRecordingToken) { _, token in
+                if token != nil {
+                    selectedTab = .record
+                }
+            }
+            .onOpenURL { incomingURL in
+                handleIncomingURL(incomingURL)
+            }
+        }
+    }
+
+    private func handleIncomingURL(_ url: URL) {
+        guard url.isFileURL else { return }
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess { url.stopAccessingSecurityScopedResource() }
+        }
+
+        let inboxDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TinyScribeInbox", isDirectory: true)
+        try? FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+
+        let ext = url.pathExtension.isEmpty ? "m4a" : url.pathExtension
+        let baseName = url.deletingPathExtension().lastPathComponent
+        let safeBase = baseName.isEmpty ? "shared-audio" : baseName
+        let targetURL = inboxDir.appendingPathComponent("\(UUID().uuidString.prefix(8))-\(safeBase).\(ext)")
+
+        do {
+            if FileManager.default.fileExists(atPath: targetURL.path) {
+                try FileManager.default.removeItem(at: targetURL)
+            }
+            try FileManager.default.copyItem(at: url, to: targetURL)
+            selectedTab = .importFile
+            actionBus.enqueueIncomingFiles([targetURL])
+        } catch {
+            // Fallback: still attempt to pass the URL directly if copying failed.
+            selectedTab = .importFile
+            actionBus.enqueueIncomingFiles([url])
         }
     }
 }

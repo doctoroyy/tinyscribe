@@ -67,6 +67,13 @@ public enum TranscriptExporter {
     }
 
     private static func renderTXT(_ record: TranscriptRecord, preferCorrected: Bool) -> String {
+        if let summary = record.summaryText, !summary.isEmpty {
+            lines.append("## AI 摘要与待办")
+            lines.append("")
+            lines.append(summary)
+            lines.append("")
+        }
+
         if preferCorrected, let corrected = record.correctedText, !corrected.isEmpty {
             return corrected
         }
