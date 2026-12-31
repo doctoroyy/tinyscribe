@@ -511,8 +511,8 @@ struct TranscriptDetailView: View {
         VStack(alignment: .leading, spacing: 10) {
             if let notices = record.correctionGuardNotices, !notices.isEmpty {
                 DisclosureGroup {
-                    ForEach(Array(notices.enumerated()), id: .offset) { item in
-                        Text(item.element)
+                    ForEach(notices.indices, id: \.self) { index in
+                        Text(notices[index])
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
