@@ -33,7 +33,7 @@ struct RecordView: View {
                 HStack {
                     if !modelManager.installedLanguages.isEmpty {
                         Menu {
-                            ForEach(modelManager.installedLanguages, id: .self) { code in
+                            ForEach(modelManager.installedLanguages, id: \.self) { code in
                                 Button {
                                     modelManager.selectedLanguageCode = code
                                 } label: {
@@ -421,7 +421,7 @@ struct WaveformView: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 4) {
-            ForEach(Array(levels.enumerated()), id: .offset) { _, level in
+            ForEach(Array(levels.enumerated()), id: \.offset) { _, level in
                 Capsule()
                     .fill(isActive ? Color.accentColor : Color.secondary.opacity(0.25))
                     .frame(width: 4, height: max(6, CGFloat(level) * 42))

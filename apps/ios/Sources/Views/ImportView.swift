@@ -97,7 +97,7 @@ struct ImportView: View {
 
             if !useAutoDetect {
                 Picker("识别语言", selection: $modelManager.selectedLanguageCode) {
-                    ForEach(modelManager.installedLanguages, id: .self) { code in
+                    ForEach(modelManager.installedLanguages, id: \.self) { code in
                         Text("\(ModelCatalog.languageLabel(for: code)) (\(code))").tag(code)
                     }
                 }

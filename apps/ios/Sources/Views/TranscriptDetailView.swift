@@ -76,7 +76,7 @@ struct TranscriptDetailView: View {
 
                         if record.hasCorrection {
                             Picker("查看版本", selection: $selectedTab) {
-                                ForEach(TranscriptViewTab.allCases, id: .self) { tab in
+                                ForEach(TranscriptViewTab.allCases, id: \.self) { tab in
                                     Text(tab.rawValue).tag(tab)
                                 }
                             }
@@ -383,7 +383,7 @@ struct TranscriptDetailView: View {
                 }
 
                 Menu {
-                    ForEach(rates, id: .self) { r in
+                    ForEach(rates, id: \.self) { r in
                         Button("\(String(format: "%.2g", r))x") {
                             playback.setRate(r)
                         }
