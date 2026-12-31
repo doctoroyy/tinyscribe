@@ -12,7 +12,7 @@ struct VocabularyAndPromptsView: View {
     var initialTab: ProToolsTab = .vocabulary
     var isPresentedInSheet: Bool = false
 
-    @Environment(.dismiss) private var dismiss
+    @Environment(\.dismiss) private var dismiss
     @State private var activeTab: ProToolsTab
     @State private var showPaywall = false
 
@@ -266,7 +266,7 @@ struct VocabularyAndPromptsView: View {
 private struct VocabularyEditorSheet: View {
     let entry: VocabularyEntry
     let onSave: (VocabularyEntry) -> Void
-    @Environment(.dismiss) private var dismiss
+    @Environment(\.dismiss) private var dismiss
 
     @State private var term: String
     @State private var misrecognized: String
@@ -314,7 +314,7 @@ private struct VocabularyEditorSheet: View {
 private struct PromptEditorSheet: View {
     let title: String
     let onSave: (String, String) -> Void
-    @Environment(.dismiss) private var dismiss
+    @Environment(\.dismiss) private var dismiss
 
     @State private var name: String
     @State private var instruction: String

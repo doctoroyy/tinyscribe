@@ -4,7 +4,7 @@ import SwiftUI
 struct PaywallView: View {
     @Bindable var entitlementManager: EntitlementManager
     var highlightFeature: ProFeature? = nil
-    @Environment(.dismiss) private var dismiss
+    @Environment(\.dismiss) private var dismiss
 
     @State private var selectedPlan: PlanChoice = .lifetime
 
