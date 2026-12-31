@@ -32,6 +32,8 @@ struct TranscriptDetailView: View {
     @State private var showToolsSheet = false
     @State private var showPaywall = false
     @State private var paywallFeature: ProFeature?
+    @State private var diarizationTask: Task<Void, Never>?
+    @State private var isDiarizing = false
 
     private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
@@ -79,6 +81,27 @@ struct TranscriptDetailView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         headerMeta
+                        TranscriptOrganizationCard(record: $record, transcriptStore: transcriptStore)
+                        SpeakerDiarizationCard(
+                            record: record,
+                            audioAvailable: transcriptStore.audioURL(for: record) != nil,
+                            isRunning: isDiarizing,
+                            disabled: correctionService.isCorrecting || correctionService.isSummarizing,
+                            run: startDiarization,
+                            cancel: {
+                                diarizationTask?.cancel()
+                                isDiarizing = false
+                            },
+                            clear: {
+                                record.clearSpeakers()
+                                transcriptStore.save(record)
+                            },
+                            rename: { id, name in
+                                if record.renameSpeaker(id: id, to: name) {
+                                    transcriptStore.save(record)
+                                }
+                            }
+                        )
                         aiCorrectionCard
                         summaryCard
 
@@ -176,6 +199,8 @@ struct TranscriptDetailView: View {
         .onDisappear {
             correctionTask?.cancel()
             summaryTask?.cancel()
+            diarizationTask?.cancel()
+            isDiarizing = false
             playback.stop()
         }
     }
@@ -484,6 +509,20 @@ struct TranscriptDetailView: View {
 
     private func correctedContentCard(_ text: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
+            if let notices = record.correctionGuardNotices, !notices.isEmpty {
+                DisclosureGroup {
+                    ForEach(Array(notices.enumerated()), id: .offset) { item in
+                        Text(item.element)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } label: {
+                    Label("已拦截 \(notices.count) 处可能改变原意的修正", systemImage: "checkmark.shield")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
             Text(text)
                 .font(.body)
                 .lineSpacing(5)
@@ -517,9 +556,16 @@ struct TranscriptDetailView: View {
             playback.seek(to: segment.startTime, autoPlay: true)
         } label: {
             VStack(alignment: .leading, spacing: 6) {
-                Text("\(TranscriptExporter.formatClock(segment.startTime)) - \(TranscriptExporter.formatClock(segment.endTime))")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                HStack(spacing: 8) {
+                    Text("\(TranscriptExporter.formatClock(segment.startTime)) - \(TranscriptExporter.formatClock(segment.endTime))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                    if let speaker = segment.speakerLabel, !speaker.isEmpty {
+                        Text(speaker)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(SpeakerColors.color(for: segment.speakerID, in: record))
+                    }
+                }
                 Text(segment.text)
                     .font(.body)
                     .foregroundStyle(.primary)
@@ -593,8 +639,9 @@ struct TranscriptDetailView: View {
         let vocab = entitlementManager.isPro ? vocabularyStore : nil
         correctionTask = Task {
             do {
+                let correctionInput = (custom != nil && !record.speakers.isEmpty) ? record.speakerTranscript : record.fullText
                 let result = try await correctionService.correct(
-                    text: record.fullText,
+                    text: correctionInput,
                     mode: mode,
                     model: llm,
                     modelURL: llmURL,
@@ -613,6 +660,38 @@ struct TranscriptDetailView: View {
         }
     }
 
+    private func startDiarization() {
+        guard let url = transcriptStore.audioURL(for: record), !record.segments.isEmpty else { return }
+        diarizationTask?.cancel()
+        isDiarizing = true
+        let segments = record.segments
+        diarizationTask = Task { @MainActor in
+            do {
+                let result = try await SpeakerDiarizer.diarize(url: url, segments: segments)
+                try Task.checkCancellation()
+                // Only copy speaker assignments so edits made meanwhile are preserved.
+                for item in result {
+                    if let index = record.segments.firstIndex(where: { $0.id == item.id }) {
+                        record.segments[index].speakerID = item.speakerID
+                        record.segments[index].speakerLabel = item.speakerLabel
+                    }
+                }
+                transcriptStore.save(record)
+                isDiarizing = false
+                if record.hasCorrection {
+                    selectedTab = .raw
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                if !Task.isCancelled {
+                    isDiarizing = false
+                    correctionError = error.localizedDescription
+                }
+            }
+        }
+    }
+
     private func startSummary() {
         guard let llm = modelManager.activeLLMModel, let llmURL = modelManager.activeLLMModelURL else {
             showNeedModelAlert = true
@@ -625,7 +704,7 @@ struct TranscriptDetailView: View {
         }
 
         summaryTask?.cancel()
-        let sourceText = (record.correctedText?.isEmpty == false) ? (record.correctedText ?? record.fullText) : record.fullText
+        let sourceText = record.summaryInput
         summaryTask = Task {
             do {
                 let result = try await correctionService.summarize(

@@ -5,11 +5,13 @@ public enum ExportFormat: String, CaseIterable, Identifiable {
     case markdown = "Markdown"
     case srt = "SRT"
     case json = "JSON"
+    case pdf = "PDF"
+    case docx = "DOCX"
 
     public var id: String { rawValue }
 
     public var requiresPro: Bool {
-        self == .srt || self == .json
+        self == .srt || self == .json || self == .pdf || self == .docx
     }
 
     public var fileExtension: String {
@@ -18,6 +20,8 @@ public enum ExportFormat: String, CaseIterable, Identifiable {
         case .markdown: return "md"
         case .srt: return "srt"
         case .json: return "json"
+        case .pdf: return "pdf"
+        case .docx: return "docx"
         }
     }
 }
@@ -33,6 +37,16 @@ public enum TranscriptExporter {
             return renderSRT(record)
         case .json:
             return renderJSON(record)
+        case .pdf, .docx:
+            return TranscriptDocument.blocks(record, preferCorrected: preferCorrected).map(\.text).joined(separator: "\n")
+        }
+    }
+
+    public static func renderData(_ record: TranscriptRecord, format: ExportFormat, preferCorrected: Bool = true) -> Data {
+        switch format {
+        case .pdf: return RichTranscriptExporter.pdf(record, preferCorrected: preferCorrected)
+        case .docx: return RichTranscriptExporter.docx(record, preferCorrected: preferCorrected)
+        default: return Data(render(record, format: format, preferCorrected: preferCorrected).utf8)
         }
     }
 
@@ -44,8 +58,8 @@ public enum TranscriptExporter {
         let baseName = safeTitle.isEmpty ? "TinyScribe" : String(safeTitle.prefix(48))
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(baseName).\(format.fileExtension)")
-        let content = render(record, format: format, preferCorrected: preferCorrected)
-        try content.write(to: url, atomically: true, encoding: .utf8)
+        let content = renderData(record, format: format, preferCorrected: preferCorrected)
+        try content.write(to: url, options: .atomic)
         return url
     }
 
@@ -72,8 +86,12 @@ public enum TranscriptExporter {
 
     private static func renderTXT(_ record: TranscriptRecord, preferCorrected: Bool) -> String {
         if preferCorrected, let corrected = record.correctedText, !corrected.isEmpty {
+            if !record.speakers.isEmpty {
+                return corrected + "\n\n" + "说话人分段\n" + record.speakerTranscript
+            }
             return corrected
         }
+        if !record.speakers.isEmpty { return record.speakerTranscript }
         return record.fullText
     }
 
@@ -89,6 +107,9 @@ public enum TranscriptExporter {
         ]
         if let modelName = record.correctionModelName, let mode = record.correctionMode {
             lines.append("- **AI 修正 / Local LLM**: \(modelName) · \(mode.titleZH)")
+        }
+        if !record.tags.isEmpty {
+            lines.append("- **标签 / Tags**: " + record.tags.joined(separator: "、"))
         }
         lines.append("")
 
@@ -113,7 +134,8 @@ public enum TranscriptExporter {
 
         if !record.segments.isEmpty {
             for seg in record.segments {
-                lines.append("**[\(formatClock(seg.startTime)) - \(formatClock(seg.endTime))]** \(seg.text)")
+                let speaker = seg.speakerLabel.map { $0.isEmpty ? "" : " **\($0)**：" } ?? ""
+                lines.append("**[\(formatClock(seg.startTime)) - \(formatClock(seg.endTime))]**\(speaker.isEmpty ? " " : speaker)\(seg.text)")
                 lines.append("")
             }
         } else {
@@ -130,7 +152,8 @@ public enum TranscriptExporter {
         for (idx, seg) in segments.enumerated() {
             let start = formatSRTTimestamp(seg.startTime)
             let end = formatSRTTimestamp(max(seg.startTime + 0.2, seg.endTime))
-            blocks.append("\(idx + 1)\n\(start) --> \(end)\n\(seg.text)")
+            let speaker = seg.speakerLabel.map { $0.isEmpty ? "" : "\($0)：" } ?? ""
+            blocks.append("\(idx + 1)\n\(start) --> \(end)\n\(speaker)\(seg.text)")
         }
         return blocks.joined(separator: "\n\n") + (blocks.isEmpty ? "" : "\n")
     }

@@ -27,6 +27,7 @@ public final class AudioCaptureService: @unchecked Sendable {
     private var recoveryAttempts = 0
     private var sessionID = 0
     private var mediaServicesLost = false
+    public private(set) var isUserPaused = false
 
     // Shared with the realtime audio callback.
     private let dataLock = NSLock()
@@ -127,6 +128,7 @@ public final class AudioCaptureService: @unchecked Sendable {
 
     public func stop() {
         guard machine.wantsRecording else { return }
+        isUserPaused = false
         machine.handle(.stopped)
         sessionID += 1
         pendingRecovery?.cancel()
@@ -145,6 +147,23 @@ public final class AudioCaptureService: @unchecked Sendable {
         levelCallback = nil
         Self.setActive(ObjectIdentifier(self), false)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    public func pauseByUser() {
+        guard machine.wantsRecording, !isUserPaused else { return }
+        isUserPaused = true
+        if machine.state == .interrupted {
+            notify()
+        } else {
+            handle(.interruptionBegan)
+        }
+    }
+
+    public func resumeByUser() {
+        guard machine.wantsRecording, isUserPaused else { return }
+        isUserPaused = false
+        if mediaServicesLost { return }
+        handle(.interruptionEnded(shouldResume: true))
     }
 
     /// Called when the app returns to the foreground. Never stops a recording.
@@ -335,6 +354,19 @@ public final class AudioCaptureService: @unchecked Sendable {
 
     private func handle(_ event: AudioCaptureEvent) {
         guard machine.wantsRecording else { return }
+
+        if isUserPaused {
+            if event == .mediaServicesLost {
+                mediaServicesLost = true
+                invalidateTap()
+            } else if event == .mediaServicesReset {
+                mediaServicesLost = false
+                invalidateTap()
+                engine = AVAudioEngine()
+                installedFormat = nil
+            }
+            if event != .interruptionBegan { return }
+        }
 
         if event == .mediaServicesLost {
             mediaServicesLost = true

@@ -10,6 +10,7 @@ public struct CorrectionResult: Sendable {
     public let modelDisplayName: String
     public let elapsedSeconds: Double
     public let completedAt: Date
+    public let guardNotices: [String]
 
     public init(
         correctedText: String,
@@ -18,8 +19,10 @@ public struct CorrectionResult: Sendable {
         modelID: String,
         modelDisplayName: String,
         elapsedSeconds: Double,
-        completedAt: Date
+        completedAt: Date,
+        guardNotices: [String] = []
     ) {
+        self.guardNotices = guardNotices
         self.correctedText = correctedText
         self.mode = mode
         self.customPromptName = customPromptName
@@ -444,6 +447,7 @@ public final class TranscriptCorrectionService {
 
         let chunks = TranscriptChunker.chunkText(trimmed, maxCharacters: 550)
         var correctedChunks: [String] = []
+        var guardNotices: [String] = []
         let vocabSection = vocabulary?.llmPromptSection
 
         for (index, chunk) in chunks.enumerated() {
@@ -486,7 +490,19 @@ public final class TranscriptCorrectionService {
             }
 
             let sanitized = CorrectionOutputSanitizer.sanitize(rawGenerated, fallbackOriginal: chunk)
-            correctedChunks.append(sanitized)
+            let baseline = vocabulary?.applyDeterministicReplacements(to: chunk) ?? chunk
+            let candidate = vocabulary?.applyDeterministicReplacements(to: sanitized) ?? sanitized
+            let decision = CorrectionGuard.evaluate(
+                original: baseline,
+                corrected: candidate,
+                mode: mode,
+                isCustomPrompt: customPrompt != nil,
+                preferredTerms: vocabulary?.activeTerms ?? []
+            )
+            for notice in decision.notices {
+                guardNotices.append(chunks.count > 1 ? "第 \(index + 1) 段：\(notice)" : notice)
+            }
+            correctedChunks.append(decision.text)
             streamingPreview = correctedChunks.joined(separator: "\n\n")
         }
 
@@ -511,7 +527,8 @@ public final class TranscriptCorrectionService {
             modelID: model.id,
             modelDisplayName: model.shortName,
             elapsedSeconds: elapsed,
-            completedAt: Date()
+            completedAt: Date(),
+            guardNotices: guardNotices
         )
     }
 

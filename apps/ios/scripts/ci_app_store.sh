@@ -140,6 +140,31 @@ with open(sys.argv[1], "rb") as f:
 modes = info.get("UIBackgroundModes")
 sys.exit(0 if isinstance(modes, list) and "audio" in modes else 1)
 PY
+  python3 - "$app_path" <<'PY' || die "Live Activity extension or archive metadata is invalid"
+import pathlib
+import plistlib
+import sys
+
+app = pathlib.Path(sys.argv[1])
+ext = app / "PlugIns" / "TinyScribeLiveActivityExtension.appex"
+
+def load(path):
+    with open(path, "rb") as f:
+        return plistlib.load(f)
+
+main = load(app / "Info.plist")
+widget = load(ext / "Info.plist")
+assert main.get("CFBundleIdentifier") == "com.doctoroyy.tinyscribe", "Unexpected app bundle ID"
+assert main.get("NSSupportsLiveActivities") is True, "NSSupportsLiveActivities must be true"
+assert widget.get("CFBundleIdentifier") == "com.doctoroyy.tinyscribe.widgets", "Unexpected extension bundle ID"
+assert widget.get("NSExtension", {}).get("NSExtensionPointIdentifier") == "com.apple.widgetkit-extension"
+for key in ("CFBundleShortVersionString", "CFBundleVersion"):
+    assert main.get(key) == widget.get(key), f"Extension {key} does not match app"
+assert (ext / widget["CFBundleExecutable"]).is_file(), "Missing extension executable"
+assert (app / "zh_correction_benchmark.json").is_file(), "Missing correction benchmark resource"
+schemes = [s for entry in main.get("CFBundleURLTypes", []) for s in entry.get("CFBundleURLSchemes", [])]
+assert "tinyscribe" in schemes, "Missing Live Activity return URL scheme"
+PY
   echo "[Audit OK] ${bundle_id} v${version} (${build}), PrivacyInfo present, ITSAppUsesNonExemptEncryption=false, UIBackgroundModes=audio"
 }
 
@@ -183,6 +208,62 @@ cmd_export() {
   "${cmd[@]}"
 }
 
+cmd_provision() {
+  local method="${1:-}"
+  local key_path="${2:-${APP_STORE_CONNECT_API_KEY_PATH:-}}"
+  case "$method" in
+    adhoc|app-store|register) ;;
+    *) die "Usage: $0 provision <adhoc|app-store|register> [api-key-path]" ;;
+  esac
+  python3 "$ROOT_DIR/scripts/provision_live_activity.py" "$method" --key "$key_path"
+}
+
+cmd_audit_ipa() {
+  local ipa="${1:-}"
+  [[ -f "$ipa" ]] || die "Usage: $0 audit-ipa <ipa-path>"
+  local temp
+  temp="$(mktemp -d)"
+  if ! unzip -q "$ipa" -d "$temp"; then
+    rm -rf "$temp"
+    die "Failed to unzip IPA"
+  fi
+  local result=0
+  local app="$temp/Payload/TinyScribe.app"
+  local ext="$app/PlugIns/TinyScribeLiveActivityExtension.appex"
+  if [[ ! -d "$ext" ]]; then
+    echo "[ERROR] Exported IPA is missing the Live Activity extension" >&2
+    result=1
+  elif ! codesign --verify --deep --strict "$app"; then
+    echo "[ERROR] Exported IPA signature verification failed" >&2
+    result=1
+  else
+    local bundle expected profile application_id team
+    for bundle in "$app" "$ext"; do
+      if [[ "$bundle" == "$app" ]]; then
+        expected="com.doctoroyy.tinyscribe"
+      else
+        expected="com.doctoroyy.tinyscribe.widgets"
+      fi
+      profile="$temp/profile.plist"
+      if ! security cms -D -i "$bundle/embedded.mobileprovision" > "$profile"; then
+        echo "[ERROR] Missing provisioning profile for $expected" >&2
+        result=1
+        continue
+      fi
+      application_id="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$profile" 2>/dev/null || true)"
+      team="$(/usr/libexec/PlistBuddy -c 'Print :ApplicationIdentifierPrefix:0' "$profile" 2>/dev/null || true)"
+      if [[ "$application_id" != "$team.$expected" ]]; then
+        echo "[ERROR] Provisioning profile does not match $expected" >&2
+        result=1
+      else
+        echo "[Signed OK] $expected"
+      fi
+    done
+  fi
+  rm -rf "$temp"
+  return "$result"
+}
+
 subcmd="${1:-}"
 shift || true
 case "${subcmd}" in
@@ -191,5 +272,7 @@ case "${subcmd}" in
   archive)        cmd_archive "$@" ;;
   audit)          cmd_audit "$@" ;;
   export)         cmd_export "$@" ;;
+  provision)      cmd_provision "$@" ;;
+  audit-ipa)      cmd_audit_ipa "$@" ;;
   *)              die "Unknown subcommand: '${subcmd}'" ;;
 esac

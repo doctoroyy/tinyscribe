@@ -1,0 +1,105 @@
+{
+  "version": "1.0",
+  "language": "zh-Hans",
+  "description": "TinyScribe 手工编写的中文语音转写纠错评测集。exampleCorrection 仅用于验证评测工具，不代表任何模型的实际输出或准确率。",
+  "samples": [
+    {
+      "id": "zh01",
+      "category": "同音字",
+      "source": "我们今天在会议室里讨轮新产品的发布计划",
+      "reference": "我们今天在会议室里讨论新产品的发布计划",
+      "exampleCorrection": "我们今天在会议室里讨论新产品的发布计划"
+    },
+    {
+      "id": "zh02",
+      "category": "数字",
+      "source": "这次会议定在3月15日上午10点开始",
+      "reference": "这次会议定在3月15日上午10点开始",
+      "exampleCorrection": "这次会议定在3月15日上午10点开始"
+    },
+    {
+      "id": "zh03",
+      "category": "数字",
+      "source": "这个项目一共需要二十万元预算请明天确认",
+      "reference": "这个项目一共需要二十万元预算，请明天确认",
+      "exampleCorrection": "这个项目一共需要二十万元预算，请明天确认"
+    },
+    {
+      "id": "zh04",
+      "category": "专有名词",
+      "source": "请用声记记录一下SwiftUI项目的进渡",
+      "reference": "请用声记记录一下SwiftUI项目的进度",
+      "exampleCorrection": "请用声记记录一下SwiftUI项目的进度"
+    },
+    {
+      "id": "zh05",
+      "category": "否定",
+      "source": "我还没有收道客户发来的合同",
+      "reference": "我还没有收到客户发来的合同",
+      "exampleCorrection": "我还没有收到客户发来的合同"
+    },
+    {
+      "id": "zh06",
+      "category": "同音字",
+      "source": "这件事需要大家在次确认后才能执行",
+      "reference": "这件事需要大家再次确认后才能执行",
+      "exampleCorrection": "这件事需要大家再次确认后才能执行"
+    },
+    {
+      "id": "zh07",
+      "category": "口语",
+      "source": "嗯我们先把这个问題解决掉",
+      "reference": "我们先把这个问题解决掉",
+      "exampleCorrection": "我们先把这个问题解决掉"
+    },
+    {
+      "id": "zh08",
+      "category": "人名",
+      "source": "请联系张伟和李娜把报到材料发过来",
+      "reference": "请联系张伟和李娜把报到材料发过来",
+      "exampleCorrection": "请联系张伟和李娜把报到材料发过来"
+    },
+    {
+      "id": "zh09",
+      "category": "数字",
+      "source": "销售额比去年增长了15%，达到120万元",
+      "reference": "销售额比去年增长了15%，达到120万元",
+      "exampleCorrection": "销售额比去年增长了15%，达到120万元"
+    },
+    {
+      "id": "zh10",
+      "category": "同音字",
+      "source": "他的工作既认真又富有创照力",
+      "reference": "他的工作既认真又富有创造力",
+      "exampleCorrection": "他的工作既认真又富有创造力"
+    },
+    {
+      "id": "zh11",
+      "category": "专有名词",
+      "source": "明天用TinyScribe测试一下离线转写功能",
+      "reference": "明天用TinyScribe测试一下离线转写功能",
+      "exampleCorrection": "明天用TinyScribe测试一下离线转写功能"
+    },
+    {
+      "id": "zh12",
+      "category": "同音字",
+      "source": "请大家注意行车安全不要忽视天气变化",
+      "reference": "请大家注意行车安全，不要忽视天气变化",
+      "exampleCorrection": "请大家注意行车安全，不要忽视天气变化"
+    },
+    {
+      "id": "zh13",
+      "category": "数字",
+      "source": "第一组有2个人第二组有5个人",
+      "reference": "第一组有2个人，第二组有5个人",
+      "exampleCorrection": "第一组有2个人，第二组有5个人"
+    },
+    {
+      "id": "zh14",
+      "category": "同音字",
+      "source": "这份报羔需要在周五之前提交给经理",
+      "reference": "这份报告需要在周五之前提交给经理",
+      "exampleCorrection": "这份报告需要在周五之前提交给经理"
+    }
+  ]
+}

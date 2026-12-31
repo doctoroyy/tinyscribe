@@ -16,6 +16,7 @@ struct TinyScribeApp: App {
     init() {
         // Register before any view can start local-model inference.
         LLMForegroundGate.shared.observeApplicationLifecycle()
+        RecordingLiveActivityManager.shared.end()
     }
 
     var body: some Scene {
@@ -56,6 +57,10 @@ struct TinyScribeApp: App {
     }
 
     private func handleIncomingURL(_ url: URL) {
+        if RecordingActivityAttributes.isRecordingURL(url) {
+            selectedTab = .record
+            return
+        }
         guard url.isFileURL else { return }
         let didAccess = url.startAccessingSecurityScopedResource()
         defer {

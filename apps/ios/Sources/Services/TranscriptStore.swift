@@ -7,6 +7,12 @@ public final class TranscriptStore {
     public let transcriptsDirectory: URL
     public let recordingsDirectory: URL
     public private(set) var records: [TranscriptRecord] = []
+    public private(set) var folders: [Folder] = []
+    public var organizationError: String?
+
+    func assignFolders(_ value: [Folder]) {
+        folders = value
+    }
 
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
@@ -35,6 +41,7 @@ public final class TranscriptStore {
         try? FileManager.default.createDirectory(at: transcriptsDirectory, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: recordingsDirectory, withIntermediateDirectories: true)
         loadAll()
+        folders = loadFolders()
     }
 
     public func audioURL(for record: TranscriptRecord) -> URL? {
@@ -105,6 +112,10 @@ public final class TranscriptStore {
             $0.title.lowercased().contains(lower) ||
             $0.fullText.lowercased().contains(lower) ||
             $0.notes.lowercased().contains(lower) ||
+            $0.correctedText?.lowercased().contains(lower) == true ||
+            $0.summaryText?.lowercased().contains(lower) == true ||
+            $0.tags.contains { $0.lowercased().contains(lower) } ||
+            $0.speakers.contains { $0.label.lowercased().contains(lower) } ||
             $0.languageCode.lowercased().contains(lower)
         }
     }

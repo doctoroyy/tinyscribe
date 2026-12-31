@@ -14,6 +14,7 @@ struct RecordView: View {
 
     @State private var captureService = AudioCaptureService()
     @State private var isRecording = false
+    @State private var isUserPaused = false
     @State private var isPreparing = false
     @State private var elapsedSeconds: Double = 0
     @State private var timer: Timer?
@@ -175,6 +176,21 @@ struct RecordView: View {
                     Text(isRecording ? "点击停止并保存" : "实时语音转录")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if isRecording {
+                        Button {
+                            if isUserPaused {
+                                captureService.resumeByUser()
+                            } else {
+                                captureService.pauseByUser()
+                            }
+                            isUserPaused = captureService.isUserPaused
+                        } label: {
+                            Label(isUserPaused ? "继续录音" : "暂停录音", systemImage: isUserPaused ? "play.fill" : "pause.fill")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
                 .padding(.bottom, 12)
             }
@@ -347,6 +363,9 @@ struct RecordView: View {
 
     private var recordingBackgroundStatus: some View {
         let message: String = {
+            if isUserPaused {
+                return "录音已暂停，点击继续录音恢复录制"
+            }
             switch captureState {
             case .interrupted:
                 return "录音被系统中断，中断结束后将自动继续"
@@ -500,9 +519,11 @@ struct RecordView: View {
             )
 
             isRecording = true
+            isUserPaused = false
             captureState = .recording
             recordingClock = RecordingClock()
             recordingClock.resume()
+            RecordingLiveActivityManager.shared.start()
             captureService.onStateChange = { state, message in
                 guard isRecording else { return }
                 captureState = state
@@ -512,6 +533,7 @@ struct RecordView: View {
                     recordingClock.pause()
                 }
                 elapsedSeconds = recordingClock.elapsed()
+                RecordingLiveActivityManager.shared.update(isPaused: state != .recording, elapsed: elapsedSeconds)
                 if let message { errorMessage = message }
             }
             let recordingTimer = Timer(timeInterval: 0.2, repeats: true) { _ in
@@ -544,7 +566,9 @@ struct RecordView: View {
         captureService.onStateChange = nil
         captureService.stop()
         isRecording = false
+        isUserPaused = false
         captureState = .idle
+        RecordingLiveActivityManager.shared.end()
         isPreparing = true
         defer { isPreparing = false }
 
@@ -600,6 +624,17 @@ struct RecordView: View {
                             vocabulary: vocab
                         )
                         entitlementManager.consumeCorrectionQuotaIfNeeded()
+                        if let latest = transcriptStore.records.first(where: { $0.id == record.id }) {
+                            record.folderID = latest.folderID
+                            record.tags = latest.tags
+                            record.isPinned = latest.isPinned
+                            for previous in latest.segments {
+                                if let index = record.segments.firstIndex(where: { $0.id == previous.id }) {
+                                    record.segments[index].speakerID = previous.speakerID
+                                    record.segments[index].speakerLabel = previous.speakerLabel
+                                }
+                            }
+                        }
                         record.applyCorrection(result)
                         transcriptStore.save(record)
                     } catch is CancellationError {

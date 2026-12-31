@@ -95,6 +95,7 @@ jobs:
           EXPORT_DIR="${RUNNER_TEMP}/export-ios"
 
           bash apps/ios/scripts/ci_app_store.sh write-auth-key "${KEY_PATH}"
+          bash apps/ios/scripts/ci_app_store.sh provision app-store "$KEY_PATH"
           bash apps/ios/scripts/ci_app_store.sh archive "${ARCHIVE_PATH}" "${DERIVED_PATH}" "${BUILD_NUMBER}" "${MARKETING_VERSION}"
           bash apps/ios/scripts/ci_app_store.sh audit "${ARCHIVE_PATH}"
           bash apps/ios/scripts/ci_app_store.sh export-options "${PLIST_PATH}" "${DESTINATION}" "${APPLE_TEAM_ID}"
@@ -102,7 +103,13 @@ jobs:
           APP_STORE_CONNECT_API_KEY_PATH="${KEY_PATH}" \
             bash apps/ios/scripts/ci_app_store.sh export "${ARCHIVE_PATH}" "${EXPORT_DIR}" "${PLIST_PATH}"
 
-          ARCHIVE_PLIST="${ARCHIVE_PATH}/Info.plist"
+          for SIGNED_IPA in "$EXPORT_DIR"/*.ipa; do
+            if [[ -f "$SIGNED_IPA" ]]; then
+              bash apps/ios/scripts/ci_app_store.sh audit-ipa "$SIGNED_IPA"
+            fi
+          done
+
+          ARCHIVE_PLIST="$ARCHIVE_PATH/Info.plist"
           VER="$(/usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleShortVersionString' "${ARCHIVE_PLIST}")"
           BLD="$(/usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleVersion' "${ARCHIVE_PLIST}")"
           echo "### TinyScribe iOS TestFlight Release" >> "${GITHUB_STEP_SUMMARY}"

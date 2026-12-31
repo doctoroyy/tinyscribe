@@ -24,6 +24,9 @@ struct ImportView: View {
     @State private var errorMessage: String?
     @State private var completedRecords: [TranscriptRecord] = []
     @State private var importQueue = ImportQueue()
+    @State private var destinationFolderID: UUID?
+    @State private var destinationTags = ""
+    @State private var autoDiarize = false
     @State private var showPaywall = false
     @State private var paywallFeature: ProFeature?
 
@@ -100,9 +103,15 @@ struct ImportView: View {
     }
 
     private func startBatch(urls: [URL], needsSecurityScope: Bool) {
+        let destination = ImportDestination(
+            folderID: transcriptStore.folder(id: destinationFolderID)?.id,
+            tags: TranscriptOrganization.parseTags(destinationTags),
+            diarize: autoDiarize
+        )
         importQueue.enqueue(
             urls,
             needsSecurityScope: needsSecurityScope,
+            destination: destination,
             onStart: {
                 isProcessing = true
                 completedRecords = []
@@ -120,7 +129,8 @@ struct ImportView: View {
                     sourceURL: item.url,
                     needsSecurityScope: item.needsSecurityScope,
                     progressBase: fileBaseProgress,
-                    progressSpan: fileSpan
+                    progressSpan: fileSpan,
+                    destination: item.destination
                 ) {
                     completedRecords.append(record)
                 }
@@ -183,6 +193,21 @@ struct ImportView: View {
                 Toggle("导入完成后自动本地 AI 修正", isOn: $modelManager.autoCorrectionEnabled)
                     .disabled(isProcessing)
             }
+
+            Divider()
+            Picker("保存到文件夹", selection: $destinationFolderID) {
+                Text("未归档").tag(UUID?.none)
+                ForEach(transcriptStore.folders) { folder in
+                    Text(folder.name).tag(Optional(folder.id))
+                }
+            }
+            HStack {
+                Text("标签")
+                Spacer()
+                TextField("多个标签用逗号分隔", text: $destinationTags)
+                    .multilineTextAlignment(.trailing)
+            }
+            Toggle("导入后离线区分说话人", isOn: $autoDiarize)
 
             Text("提示：也支持在「语音备忘录」「文件」或微信中点击分享 → 打开方式 → 选择「声记」直接导入。")
                 .font(.caption)
@@ -257,7 +282,7 @@ struct ImportView: View {
             ForEach(completedRecords) { record in
                 NavigationLink {
                     TranscriptDetailView(
-                        record: record,
+                        record: transcriptStore.records.first(where: { $0.id == record.id }) ?? record,
                         transcriptStore: transcriptStore,
                         modelManager: modelManager,
                         correctionService: correctionService,
@@ -294,7 +319,8 @@ struct ImportView: View {
         sourceURL: URL,
         needsSecurityScope: Bool,
         progressBase: Double,
-        progressSpan: Double
+        progressSpan: Double,
+        destination: ImportDestination = ImportDestination()
     ) async -> TranscriptRecord? {
         let didAccess = needsSecurityScope ? sourceURL.startAccessingSecurityScopedResource() : false
         let backgroundLease = BackgroundTaskLease(name: "TinyScribe.ImportFile")
@@ -369,7 +395,22 @@ struct ImportView: View {
                 audioFileName: FileManager.default.fileExists(atPath: savedURL.path) ? savedName : nil,
                 words: words
             )
+            destination.apply(to: &record, existingFolders: transcriptStore.folders)
             transcriptStore.save(record)
+
+            if destination.diarize && !record.segments.isEmpty {
+                statusText = "正在本机区分说话人…"
+                do {
+                    record.segments = try await speakerDiarizationForImport(samples: decoded.samples16k, segments: record.segments)
+                    mergeOrganization(into: &record)
+                    transcriptStore.save(record)
+                } catch is CancellationError {
+                    return record
+                } catch {
+                    // Keep the completed transcript if diarization cannot find usable speech.
+                    statusText = "转录已保存，未能区分说话人：\(error.localizedDescription)"
+                }
+            }
             backgroundLease.end()
 
             if canCorrect,
@@ -393,6 +434,7 @@ struct ImportView: View {
                     self.statusText = msg
                 }
                 entitlementManager.consumeCorrectionQuotaIfNeeded()
+                mergeOrganization(into: &record)
                 record.applyCorrection(result)
                 transcriptStore.save(record)
             }
@@ -403,6 +445,25 @@ struct ImportView: View {
         } catch {
             errorMessage = error.localizedDescription
             return nil
+        }
+    }
+
+    private func mergeOrganization(into record: inout TranscriptRecord) {
+        if let latest = transcriptStore.records.first(where: { $0.id == record.id }) {
+            record.folderID = latest.folderID
+            record.tags = latest.tags
+            record.isPinned = latest.isPinned
+        }
+    }
+
+    private func speakerDiarizationForImport(samples: [Float], segments: [TranscriptSegment]) async throws -> [TranscriptSegment] {
+        let worker = Task.detached(priority: .userInitiated) {
+            try SpeakerDiarizer.diarize(samples: samples, segments: segments)
+        }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
         }
     }
 }

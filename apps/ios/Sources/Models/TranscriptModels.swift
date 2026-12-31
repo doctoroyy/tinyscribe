@@ -35,8 +35,12 @@ public struct TranscriptSegment: Identifiable, Codable, Hashable, Sendable {
     public var endTime: Double
     public var text: String
     public var words: [TimedWord]
+    public var speakerID: String?
+    public var speakerLabel: String?
 
-    public init(id: UUID = UUID(), startTime: Double, endTime: Double, text: String, words: [TimedWord]) {
+    public init(id: UUID = UUID(), startTime: Double, endTime: Double, text: String, words: [TimedWord], speakerID: String? = nil, speakerLabel: String? = nil) {
+        self.speakerID = speakerID
+        self.speakerLabel = speakerLabel
         self.id = id
         self.startTime = startTime
         self.endTime = endTime
@@ -80,6 +84,11 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
     public var summaryModelName: String?
     public var summarizedAt: Date?
     public var summaryLatencySeconds: Double?
+
+    // Library organization and correction safeguards (v1.3.0, backward compatible)
+    public var folderID: UUID?
+    public var tags: [String] = []
+    public var correctionGuardNotices: [String]?
 
     public var hasCorrection: Bool {
         guard let c = correctedText?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
@@ -158,6 +167,7 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
         case correctedText, correctionMode, customPromptName, correctionModelID, correctionModelName
         case correctedAt, correctionLatencySeconds
         case summaryText, summaryModelID, summaryModelName, summarizedAt, summaryLatencySeconds
+        case folderID, tags, correctionGuardNotices
     }
 
     public init(from decoder: Decoder) throws {
@@ -187,6 +197,9 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
         self.summaryModelName = try c.decodeIfPresent(String.self, forKey: .summaryModelName)
         self.summarizedAt = try c.decodeIfPresent(Date.self, forKey: .summarizedAt)
         self.summaryLatencySeconds = try c.decodeIfPresent(Double.self, forKey: .summaryLatencySeconds)
+        self.folderID = try c.decodeIfPresent(UUID.self, forKey: .folderID)
+        self.tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        self.correctionGuardNotices = try c.decodeIfPresent([String].self, forKey: .correctionGuardNotices)
     }
 
     public mutating func applyCorrection(_ result: CorrectionResult) {
@@ -197,6 +210,7 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
         self.correctionModelName = result.modelDisplayName
         self.correctedAt = result.completedAt
         self.correctionLatencySeconds = result.elapsedSeconds
+        self.correctionGuardNotices = result.guardNotices.isEmpty ? nil : result.guardNotices
         self.updatedAt = Date()
     }
 

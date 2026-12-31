@@ -39,6 +39,10 @@ tinyscribe/
 └── LICENSE
 ```
 
+## Chinese correction evaluation
+
+The 14-sample benchmark is in [core/benchmarks/zh_correction_benchmark.json](core/benchmarks/zh_correction_benchmark.json). CER = (substitutions + deletions + insertions) / reference characters, after Unicode normalization and removal of punctuation and whitespace. Run `python3 core/benchmarks/evaluate.py --self-check` to verify the evaluator with handwritten examples, or `python3 core/benchmarks/evaluate.py --hypotheses hypotheses.json` with a JSON object mapping sample IDs to model outputs. Swift equivalent: `CorrectionBenchmarkEvaluator`. `CorrectionGuard` rejects changes to numbers and entities, reversed negations, and excessive rewrites.
+
 ## Building
 On macOS, from the repository root:
 

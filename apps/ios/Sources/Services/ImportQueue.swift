@@ -1,10 +1,30 @@
 import Foundation
 import Observation
 
+struct ImportDestination: Sendable {
+    var folderID: UUID? = nil
+    var tags: [String] = []
+    var diarize: Bool = false
+
+    init(folderID: UUID? = nil, tags: [String] = [], diarize: Bool = false) {
+        self.folderID = folderID
+        self.tags = TranscriptOrganization.normalizeTags(tags)
+        self.diarize = diarize
+    }
+
+    func apply(to record: inout TranscriptRecord, existingFolders: [Folder]) {
+        if let folderID, existingFolders.contains(where: { $0.id == folderID }) {
+            record.folderID = folderID
+        }
+        record.tags = TranscriptOrganization.normalizeTags(record.tags + tags)
+    }
+}
+
 struct ImportQueueItem {
     let url: URL
     let needsSecurityScope: Bool
     var acquiredScope: Bool = false
+    var destination = ImportDestination()
 }
 
 /// Serial FIFO for picked and externally shared media. Adding files never cancels active work.
@@ -23,6 +43,7 @@ final class ImportQueue {
     func enqueue(
         _ urls: [URL],
         needsSecurityScope: Bool,
+        destination: ImportDestination = ImportDestination(),
         onStart: @escaping @MainActor () -> Void,
         process: @escaping Processor,
         onFinish: @escaping @MainActor (Bool) -> Void
@@ -36,7 +57,7 @@ final class ImportQueue {
         }
         for url in urls {
             let acquired = needsSecurityScope ? url.startAccessingSecurityScopedResource() : false
-            pending.append(ImportQueueItem(url: url, needsSecurityScope: needsSecurityScope, acquiredScope: acquired))
+            pending.append(ImportQueueItem(url: url, needsSecurityScope: needsSecurityScope, acquiredScope: acquired, destination: destination))
         }
         total += urls.count
         pendingCount = pending.count
