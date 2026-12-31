@@ -57,7 +57,7 @@ struct RecordView: View {
                             .padding(.vertical, 8)
                             .background(.ultraThinMaterial, in: Capsule())
                         }
-                        .disabled(isRecording || isPreparing || correctionService.isCorrecting)
+                        .disabled(isRecording || isPreparing)
                     } else {
                         Label("未安装语音模型", systemImage: "exclamationmark.triangle.fill")
                             .font(.subheadline)
@@ -66,62 +66,22 @@ struct RecordView: View {
 
                     Spacer()
 
-                    if let llm = modelManager.activeLLMModel {
-                        Button {
-                            modelManager.autoCorrectionEnabled.toggle()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "sparkles")
-                                Text(modelManager.autoCorrectionEnabled ? "自动修正: \(llm.shortName)" : "自动修正已关")
-                                    .lineLimit(1)
-                            }
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(
-                                modelManager.autoCorrectionEnabled ? Color.indigo.opacity(0.16) : Color(.tertiarySystemFill),
-                                in: Capsule()
-                            )
-                            .foregroundStyle(modelManager.autoCorrectionEnabled ? .indigo : .secondary)
-                        }
-                        .disabled(isRecording || isPreparing || correctionService.isCorrecting)
-                    } else {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(isRecording ? Color.red : Color.green.opacity(0.8))
-                                .frame(width: 8, height: 8)
-                            Text(isRecording ? TranscriptExporter.formatClock(elapsedSeconds) : "端侧离线")
-                                .font(.subheadline.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(isRecording ? Color.red : Color.green.opacity(0.8))
+                            .frame(width: 8, height: 8)
+                        Text(isRecording ? TranscriptExporter.formatClock(elapsedSeconds) : "端侧离线")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
                 }
                 .padding(.horizontal)
 
+                autoCorrectionPill
+
                 // Live AI post-correction banner
                 if correctionService.isCorrecting {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Label(correctionService.statusMessage, systemImage: "sparkles")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.indigo)
-                            Spacer()
-                            Button("跳过") {
-                                postCorrectionTask?.cancel()
-                            }
-                            .font(.caption.weight(.semibold))
-                        }
-                        ProgressView(value: correctionService.progress)
-                        if !correctionService.streamingPreview.isEmpty {
-                            Text(correctionService.streamingPreview)
-                                .font(.footnote)
-                                .foregroundStyle(.primary)
-                                .lineLimit(4)
-                        }
-                    }
-                    .padding(12)
-                    .background(Color.indigo.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
-                    .padding(.horizontal)
+                    correctionProgressBanner
                 }
 
                 // Live transcript canvas
@@ -132,41 +92,26 @@ struct RecordView: View {
                                 VStack(spacing: 12) {
                                     Image(systemName: "waveform.and.mic")
                                         .font(.system(size: 44))
-                                        .foregroundStyle(.secondary.opacity(0.6))
-                                    Text(isRecording ? "正在聆听，请开始说话…" : "点击下方按钮开始离线实时语音转录")
-                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary.opacity(0.5))
+                                    Text(isRecording ? "正在聆听，请开始说话…" : "点击下方按钮开始实时离线语音转录")
+                                        .font(.body)
                                         .foregroundStyle(.secondary)
-                                    if !modelManager.hasAnyLLMInstalled {
-                                        Button {
-                                            openModelsTab()
-                                        } label: {
-                                            Label("下载本地 Qwen 模型开启 AI 纠错", systemImage: "sparkles")
-                                                .font(.caption.weight(.medium))
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .tint(.indigo)
-                                        .padding(.top, 4)
-                                    }
+                                        .multilineTextAlignment(.center)
                                 }
                                 .frame(maxWidth: .infinity)
-                                .padding(.top, 80)
+                                .padding(.top, 72)
                             } else {
-                                let committedText = WordAssembler.assembleText(from: committedWords)
-                                let partialText = WordAssembler.assembleText(from: partialWords)
-                                Text(committedText)
+                                liveTranscriptText
                                     .font(.title3)
-                                    .foregroundStyle(.primary)
+                                    .lineSpacing(6)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                     .textSelection(.enabled)
-                                + Text(partialText.isEmpty ? "" : (committedText.isEmpty ? partialText : " " + partialText))
-                                    .font(.title3)
-                                    .foregroundStyle(.secondary)
                                 Color.clear.frame(height: 1).id("bottom")
                             }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
                         .padding()
                     }
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .padding(.horizontal)
                     .onChange(of: committedWords.count) { _, _ in
                         withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -176,57 +121,49 @@ struct RecordView: View {
                     }
                 }
 
-                // Waveform + timer
-                VStack(spacing: 6) {
-                    WaveformView(levels: levelHistory, isActive: isRecording)
-                        .frame(height: 44)
-                        .padding(.horizontal, 24)
-                    if isRecording {
-                        Text(TranscriptExporter.formatClock(elapsedSeconds))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.red)
-                    }
-                }
+                // Live audio waveform bars
+                WaveformView(levels: levelHistory, isActive: isRecording)
+                    .frame(height: 44)
+                    .padding(.horizontal, 24)
 
                 // Record / Stop button
-                HStack(spacing: 24) {
+                VStack(spacing: 8) {
                     Button {
-                        Task {
-                            if isRecording {
-                                await stopRecording()
-                            } else {
-                                await startRecording()
-                            }
+                        if isRecording {
+                            Task { await stopRecording() }
+                        } else {
+                            Task { await startRecording() }
                         }
                     } label: {
                         ZStack {
                             Circle()
-                                .fill(isRecording ? Color.red : Color.accentColor)
-                                .frame(width: 74, height: 74)
-                                .shadow(color: (isRecording ? Color.red : Color.accentColor).opacity(0.35), radius: 10, y: 4)
+                                .stroke(isRecording ? Color.red.opacity(0.35) : Color.accentColor.opacity(0.25), lineWidth: 5)
+                                .frame(width: 84, height: 84)
                             if isPreparing {
                                 ProgressView()
-                                    .tint(.white)
                             } else if isRecording {
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(.white)
-                                    .frame(width: 24, height: 24)
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color.red)
+                                    .frame(width: 30, height: 30)
                             } else {
-                                Image(systemName: "mic.fill")
-                                    .font(.system(size: 30, weight: .semibold))
-                                    .foregroundStyle(.white)
+                                Circle()
+                                    .fill(Color.red)
+                                    .frame(width: 66, height: 66)
                             }
                         }
                     }
-                    .disabled(isPreparing || correctionService.isCorrecting || !modelManager.isReady(for: modelManager.selectedLanguageCode))
+                    .disabled(isPreparing || !modelManager.isReady(for: modelManager.selectedLanguageCode))
+                    .accessibilityLabel(isRecording ? "停止录制" : "开始录制")
+
+                    Text(isRecording ? "点击停止并保存" : "实时语音转录")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 .padding(.bottom, 12)
             }
-            .padding(.top, 8)
-            .background(Color(.systemGroupedBackground))
             .navigationTitle("声记 TinyScribe")
             .navigationBarTitleDisplayMode(.inline)
-            .alert("录音失败", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
+            .alert("提示", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
                 Button("确定", role: .cancel) {}
             } message: {
                 Text(errorMessage ?? "")
@@ -243,45 +180,126 @@ struct RecordView: View {
         }
     }
 
+    @ViewBuilder
+    private var autoCorrectionPill: some View {
+        HStack {
+            if let llm = modelManager.activeLLMModel {
+                Button {
+                    modelManager.autoCorrectionEnabled.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                        Text(modelManager.autoCorrectionEnabled ? "录音后自动修正：\(llm.shortName)" : "录音后自动修正：已关闭")
+                            .lineLimit(1)
+                    }
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        modelManager.autoCorrectionEnabled ? Color.indigo.opacity(0.16) : Color(.tertiarySystemFill),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(modelManager.autoCorrectionEnabled ? Color.indigo : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .disabled(isRecording || isPreparing || correctionService.isCorrecting)
+            } else {
+                Button {
+                    openModelsTab()
+                } label: {
+                    Label("下载本地 Qwen 模型开启 AI 修正", systemImage: "sparkles")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .tint(.indigo)
+                .controlSize(.small)
+            }
+            Spacer()
+        }
+        .padding(.horizontal)
+    }
+
+    private var correctionProgressBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(correctionService.statusMessage, systemImage: "sparkles")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.indigo)
+                Spacer()
+                Button("跳过") {
+                    postCorrectionTask?.cancel()
+                }
+                .font(.caption.weight(.semibold))
+            }
+            ProgressView(value: correctionService.progress)
+            if !correctionService.streamingPreview.isEmpty {
+                Text(correctionService.streamingPreview)
+                    .font(.footnote)
+                    .foregroundStyle(.primary)
+                    .lineLimit(4)
+            }
+        }
+        .padding(12)
+        .background(Color.indigo.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+        .padding(.horizontal)
+    }
+
+    private var liveTranscriptText: Text {
+        let committedStr = WordAssembler.assembleText(from: committedWords)
+        let partialStr = WordAssembler.assembleText(from: partialWords)
+        if committedStr.isEmpty {
+            return Text(partialStr).foregroundColor(.secondary).italic()
+        } else if partialStr.isEmpty {
+            return Text(committedStr).foregroundColor(.primary)
+        } else {
+            return Text(committedStr).foregroundColor(.primary)
+                + Text(" ")
+                + Text(partialStr).foregroundColor(.secondary).italic()
+        }
+    }
+
     private var missingModelBanner: some View {
         HStack(spacing: 12) {
             Image(systemName: "arrow.down.circle.fill")
                 .font(.title2)
                 .foregroundStyle(.blue)
             VStack(alignment: .leading, spacing: 2) {
-                Text("请先下载语音识别模型")
+                Text("请先下载离线语音模型")
                     .font(.subheadline.weight(.semibold))
-                Text("首次使用请在「模型与设置」下载中文或其他语言包（约 35 MB）。")
+                Text("中文模型约 35 MB，下载后全程离线运行")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("去下载") { openModelsTab() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+            Button("去下载") {
+                openModelsTab()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
         }
         .padding(12)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .padding(.horizontal)
     }
 
     private func startRecording() async {
-        guard let spec = modelManager.modelSpec(supporting: modelManager.selectedLanguageCode),
-              modelManager.hasVAD else {
-            openModelsTab()
+        errorMessage = nil
+        let lang = modelManager.selectedLanguageCode
+        guard let spec = modelManager.modelSpec(supporting: lang), modelManager.hasVAD else {
+            errorMessage = "当前语言模型尚未下载，请前往「模型与设置」页下载。"
             return
         }
 
         isPreparing = true
         defer { isPreparing = false }
 
-        do {
-            let granted = await captureService.requestMicrophonePermission()
-            guard granted else {
-                errorMessage = "未获得麦克风权限，请在系统设置中允许「声记 TinyScribe」访问麦克风。"
-                return
-            }
+        let granted = await AudioCaptureService.requestPermission()
+        guard granted else {
+            errorMessage = AudioCaptureError.permissionDenied.localizedDescription
+            return
+        }
 
+        do {
             let paraURL = (modelManager.autoParagraphEnabled && modelManager.hasPara) ? modelManager.paraURL : nil
             try await engine.loadModel(
                 asrURL: modelManager.modelURL(for: spec),
@@ -289,50 +307,47 @@ struct RecordView: View {
                 paraURL: paraURL
             )
             try await engine.startLiveSession(
-                language: modelManager.selectedLanguageCode,
+                language: lang,
                 beam: UInt32(modelManager.beamWidth),
+                lowCPU: false,
                 context: modelManager.currentContextBias
             )
 
+            let (fileName, fileURL) = transcriptStore.newRecordingURL(extension: "m4a")
+            currentRecordingFileName = fileName
             committedWords = []
             partialWords = []
             elapsedSeconds = 0
-
-            let (fileName, fileURL) = transcriptStore.newRecordingURL(extension: "m4a")
-            currentRecordingFileName = fileName
 
             let (stream, continuation) = AsyncStream<[Float]>.makeStream()
             chunkQueue = continuation
             consumerTask = Task {
                 for await samples in stream {
-                    let update = await engine.pushAudio(samples: samples)
+                    let update = await engine.pushAudioChunk(samples)
                     await MainActor.run {
-                        if !update.committed.isEmpty {
-                            self.committedWords = update.committed
-                        }
-                        self.partialWords = update.partial
+                        self.committedWords = update.committedWords
+                        self.partialWords = update.partialWords
                     }
                 }
             }
 
             try captureService.start(
-                recordingFileURL: fileURL,
-                onPCMChunk: { samples in
-                    continuation.yield(samples)
+                recordingURL: fileURL,
+                onPCMChunk: { chunk in
+                    continuation.yield(chunk)
                 },
                 onLevel: { level in
                     Task { @MainActor in
-                        self.levelHistory.removeFirst()
-                        self.levelHistory.append(level)
+                        if levelHistory.count >= 32 { levelHistory.removeFirst() }
+                        levelHistory.append(max(0.05, level))
                     }
                 }
             )
 
             isRecording = true
-            timer?.invalidate()
-            timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+            timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in
                 Task { @MainActor in
-                    self.elapsedSeconds += 0.25
+                    elapsedSeconds += 0.2
                 }
             }
         } catch {
@@ -350,6 +365,7 @@ struct RecordView: View {
         captureService.stop()
         isRecording = false
         isPreparing = true
+        defer { isPreparing = false }
 
         chunkQueue?.finish()
         chunkQueue = nil
@@ -362,7 +378,6 @@ struct RecordView: View {
         committedWords = finalWords
         partialWords = []
         levelHistory = Array(repeating: 0.06, count: 32)
-        isPreparing = false
 
         let assembled = WordAssembler.assembleText(from: finalWords)
         guard !assembled.isEmpty || elapsedSeconds >= 0.5 else { return }
@@ -383,7 +398,7 @@ struct RecordView: View {
         )
         transcriptStore.save(record)
 
-        // Optional automatic on-device LLM correction right after recording stops
+        // Optional automatic on-device LLM correction right after recording stops.
         if modelManager.autoCorrectionEnabled,
            !assembled.isEmpty,
            let llm = modelManager.activeLLMModel,
@@ -400,9 +415,9 @@ struct RecordView: View {
                     record.applyCorrection(result)
                     transcriptStore.save(record)
                 } catch is CancellationError {
-                    // User skipped correction; raw record is already saved
+                    // User skipped correction; the raw record is already saved.
                 } catch {
-                    // Keep raw record intact even if LLM fails
+                    // Keep the raw record intact even if the LLM fails.
                     errorMessage = "原始转写已保存，但 AI 自动修正失败：\(error.localizedDescription)"
                 }
             }

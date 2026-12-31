@@ -330,7 +330,7 @@ struct TranscriptDetailView: View {
     private func segmentRow(_ segment: TranscriptSegment) -> some View {
         let isActive = playback.isPlaying && playback.currentTime >= segment.startTime && playback.currentTime <= segment.endTime + 0.3
         return Button {
-            playback.seek(to: segment.startTime)
+            playback.seek(to: segment.startTime, autoPlay: true)
             if !playback.isPlaying {
                 playback.togglePlayPause()
             }
