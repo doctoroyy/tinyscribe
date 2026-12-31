@@ -179,7 +179,7 @@ struct TranscriptDetailView: View {
         }
         .onAppear {
             if let url = transcriptStore.audioURL(for: record) {
-                try? playback.load(url: url)
+                playback.load(url: url)
             }
         }
         .onDisappear {
@@ -369,7 +369,7 @@ struct TranscriptDetailView: View {
                     Slider(
                         value: Binding(
                             get: { playback.currentTime },
-                            set: { playback.seek(to: $0) }
+                            set: { playback.seek(to: $0, autoPlay: false) }
                         ),
                         in: 0...max(0.1, playback.duration)
                     )
@@ -385,11 +385,11 @@ struct TranscriptDetailView: View {
                 Menu {
                     ForEach(rates, id: \.self) { r in
                         Button("\(String(format: "%.2g", r))x") {
-                            playback.setRate(r)
+                            playback.playbackRate = r
                         }
                     }
                 } label: {
-                    Text("\(String(format: "%.2g", playback.rate))x")
+                    Text("\(String(format: "%.2g", playback.playbackRate))x")
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
