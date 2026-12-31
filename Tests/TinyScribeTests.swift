@@ -129,13 +129,14 @@ final class TinyScribeTests: XCTestCase {
         XCTAssertEqual(status, Z_OK)
         defer { deflateEnd(&stream) }
 
-        var output = Data(count: input.count + 64)
+        let outCapacity = input.count + 64
+        var output = Data(count: outCapacity)
         let outCount: Int = input.withUnsafeBytes { inRaw in
             output.withUnsafeMutableBytes { outRaw in
                 stream.next_in = UnsafeMutablePointer<Bytef>(mutating: inRaw.bindMemory(to: Bytef.self).baseAddress!)
                 stream.avail_in = uInt(input.count)
                 stream.next_out = outRaw.bindMemory(to: Bytef.self).baseAddress!
-                stream.avail_out = uInt(output.count)
+                stream.avail_out = uInt(outCapacity)
                 let res = deflate(&stream, Z_FINISH)
                 XCTAssertEqual(res, Z_STREAM_END)
                 return Int(stream.total_out)
