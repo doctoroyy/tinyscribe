@@ -178,7 +178,7 @@ final class ProFeaturesTests: XCTestCase {
         XCTAssertEqual(redecoded.summaryText, "### 核心摘要\n- 测试要点")
         XCTAssertEqual(redecoded.summaryModelName, "Qwen2.5 1.5B")
 
-        let md = TranscriptExporter.render(record: redecoded, format: .markdown)
+        let md = TranscriptExporter.render(redecoded, format: .markdown)
         XCTAssertTrue(md.contains("## AI 摘要与待办"))
         XCTAssertTrue(md.contains("测试要点"))
     }
