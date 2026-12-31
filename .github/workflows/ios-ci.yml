@@ -1,0 +1,73 @@
+name: iOS CI (Build, Test & Archive)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ios-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios-ci:
+    name: Build TinyASR XCFramework, Run iOS Tests & Archive
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable with iOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Cache TinyASR XCFramework
+        id: cache-tinyasr
+        uses: actions/cache@v4
+        with:
+          path: Vendor/TinyASR.xcframework
+          key: tinyasr-xcframework-${{ hashFiles('Vendor/tinyasr/**', 'scripts/build_tinyasr_xcframework.sh') }}
+
+      - name: Build TinyASR XCFramework
+        if: steps.cache-tinyasr.outputs.cache-hit != 'true'
+        run: bash scripts/build_tinyasr_xcframework.sh all
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Run iOS Simulator unit tests
+        run: |
+          set -euo pipefail
+          SIM_ID="$(xcrun simctl list devices available iPhone --json | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devs in sorted(data.get('devices', {}).items(), reverse=True):
+              if 'iOS' not in runtime:
+                  continue
+              for d in devs:
+                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                      print(d['udid'])
+                      sys.exit(0)
+          sys.exit(1)
+          ")"
+          echo "Using iOS Simulator UDID: ${SIM_ID}"
+          xcodebuild test \
+            -project TinyScribe.xcodeproj \
+            -scheme TinyScribe \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${SIM_ID}" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build & Audit Release iOS Archive (unsigned)
+        run: |
+          set -euo pipefail
+          ARCHIVE_PATH="${RUNNER_TEMP}/TinyScribe-iOS.xcarchive"
+          DERIVED_PATH="${RUNNER_TEMP}/dd-ios"
+          bash scripts/ci_app_store.sh archive "${ARCHIVE_PATH}" "${DERIVED_PATH}"
+          bash scripts/ci_app_store.sh audit "${ARCHIVE_PATH}"
