@@ -199,6 +199,8 @@ final class RegressionFixTests: XCTestCase {
         let lease = BackgroundTaskLease(name: "TinyScribe.LLMCorrection", provider: provider)
         let service = TranscriptCorrectionService()
         service.setCorrectionLeaseForTesting(lease)
+        // The tests control the foreground gate independently of the simulator's active state.
+        service.synchronizeForegroundGate = {}
         defer {
             lease.end()
             service.setCorrectionLeaseForTesting(nil)
@@ -246,6 +248,8 @@ final class RegressionFixTests: XCTestCase {
         let lease = BackgroundTaskLease(name: "cancel", provider: provider)
         let service = TranscriptCorrectionService()
         service.setCorrectionLeaseForTesting(lease)
+        // The tests control the foreground gate independently of the simulator's active state.
+        service.synchronizeForegroundGate = {}
         defer {
             lease.end()
             service.setCorrectionLeaseForTesting(nil)

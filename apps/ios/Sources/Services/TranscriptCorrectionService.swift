@@ -358,9 +358,13 @@ public final class TranscriptCorrectionService {
         finalizationLease?.end()
     }
 
+    var synchronizeForegroundGate: @MainActor () -> Void = {
+        LLMForegroundGate.shared.synchronizeWithApplication()
+    }
+
     private func waitForForeground() async throws {
         let gate = LLMForegroundGate.shared
-        gate.synchronizeWithApplication()
+        synchronizeForegroundGate()
         if !gate.isAllowed { deferred() }
         try await gate.waitUntilAllowed { [weak self] in
             self?.deferred()
