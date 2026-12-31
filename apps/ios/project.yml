@@ -39,7 +39,7 @@ targets:
         OTHER_LDFLAGS:
           - "-lz"
     dependencies:
-      - framework: Vendor/TinyASR.xcframework
+      - framework: ../../core/TinyASR.xcframework
         embed: false
     scheme:
       testTargets:

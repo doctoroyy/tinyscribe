@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-CRATE_DIR="${ROOT_DIR}/Vendor/tinyasr"
-OUT_DIR="${ROOT_DIR}/Vendor/TinyASR.xcframework"
-HEADERS_DIR="${ROOT_DIR}/Vendor/.tinyasr-headers"
+CORE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+CRATE_DIR="${CORE_DIR}/tinyasr"
+OUT_DIR="${CORE_DIR}/TinyASR.xcframework"
+HEADERS_DIR="${CORE_DIR}/.tinyasr-headers"
 MODE="${1:-all}"
 
 echo "[TinyASR] Rust version: $(rustc --version)"

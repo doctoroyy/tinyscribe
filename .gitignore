@@ -1,7 +1,7 @@
 TinyScribe.xcodeproj/
-Vendor/TinyASR.xcframework/
-Vendor/.tinyasr-headers/
-Vendor/tinyasr/target/
+/core/TinyASR.xcframework/
+/core/.tinyasr-headers/
+/core/tinyasr/target/
 .build/
 DerivedData/
 *.xcarchive
