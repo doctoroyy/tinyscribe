@@ -82,9 +82,11 @@ final class PlaybackPerformanceTests: XCTestCase {
         let spans = PlaybackSegmentLookup.spans(from: segments)
         XCTAssertTrue(PlaybackSegmentLookup.isSortedByStart(spans))
         let sorted = segments.sorted { $0.startTime < $1.startTime }
-        // Gap between end (3.0) and next start (3.2) extended by grace 0.3 -> active until 3.3.
-        XCTAssertEqual(PlaybackSegmentLookup.activeSegmentID(at: 3.25, in: spans), sorted[0].id)
+        // The first segment ends at 3.0 but remains active during the grace period before the next one starts.
+        XCTAssertEqual(PlaybackSegmentLookup.activeSegmentID(at: 3.1, in: spans), sorted[0].id)
         XCTAssertEqual(PlaybackSegmentLookup.activeSegmentID(at: 3.2, in: spans), sorted[1].id)
+        // Once the second segment starts, it is the latest active segment.
+        XCTAssertEqual(PlaybackSegmentLookup.activeSegmentID(at: 3.25, in: spans), sorted[1].id)
         XCTAssertNil(PlaybackSegmentLookup.activeSegmentID(at: -5, in: spans))
         XCTAssertNil(PlaybackSegmentLookup.activeSegmentID(at: 10_000, in: spans))
         XCTAssertNil(PlaybackSegmentLookup.activeSegmentID(at: 0, in: []))
