@@ -1,0 +1,123 @@
+name: Ad Hoc IPA (iOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: 'CFBundleVersion (digits only)'
+        type: string
+        required: false
+        default: '2'
+      marketing_version:
+        description: 'CFBundleShortVersionString'
+        type: string
+        required: false
+        default: '1.0.0'
+
+permissions:
+  contents: read
+
+jobs:
+  adhoc:
+    name: Archive & export Ad Hoc IPA
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable with iOS arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache TinyASR XCFramework (iOS)
+        id: cache-tinyasr
+        uses: actions/cache@v4
+        with:
+          path: core/TinyASR.xcframework
+          key: tinyasr-xcframework-ios-${{ hashFiles('core/tinyasr/**', 'core/scripts/build_tinyasr_xcframework.sh') }}
+
+      - name: Build TinyASR XCFramework (iOS)
+        if: steps.cache-tinyasr.outputs.cache-hit != 'true'
+        run: bash core/scripts/build_tinyasr_xcframework.sh ios
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: apps/ios
+        run: xcodegen generate
+
+      - name: Archive, audit & export Ad Hoc IPA (cloud signing)
+        env:
+          BUILD_NUMBER: ${{ inputs.build_number || '2' }}
+          MARKETING_VERSION: ${{ inputs.marketing_version || '1.0.0' }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID || 'JM3HNWA799' }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          APP_STORE_CONNECT_API_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          KEY_PATH="${RUNNER_TEMP}/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
+          ARCHIVE_PATH="${RUNNER_TEMP}/TinyScribe-iOS.xcarchive"
+          DERIVED_PATH="${RUNNER_TEMP}/dd-ios"
+          PLIST_PATH="${RUNNER_TEMP}/ExportOptions-AdHoc.plist"
+          EXPORT_DIR="${RUNNER_TEMP}/export-adhoc"
+
+          bash apps/ios/scripts/ci_app_store.sh write-auth-key "${KEY_PATH}"
+          bash apps/ios/scripts/ci_app_store.sh archive "${ARCHIVE_PATH}" "${DERIVED_PATH}" "${BUILD_NUMBER}" "${MARKETING_VERSION}"
+          bash apps/ios/scripts/ci_app_store.sh audit "${ARCHIVE_PATH}"
+
+          cat > "${PLIST_PATH}" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>destination</key>
+            <string>export</string>
+            <key>manageAppVersionAndBuildNumber</key>
+            <false/>
+            <key>method</key>
+            <string>release-testing</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+            <key>teamID</key>
+            <string>${APPLE_TEAM_ID}</string>
+            <key>stripSwiftSymbols</key>
+            <true/>
+            <key>thinning</key>
+            <string><none></string>
+          </dict>
+          </plist>
+          EOF
+
+          APP_STORE_CONNECT_API_KEY_PATH="${KEY_PATH}" \
+            bash apps/ios/scripts/ci_app_store.sh export "${ARCHIVE_PATH}" "${EXPORT_DIR}" "${PLIST_PATH}"
+
+          ls -la "${EXPORT_DIR}"
+          IPA="$(ls "${EXPORT_DIR}"/*.ipa | head -1)"
+          mkdir -p "${GITHUB_WORKSPACE}/adhoc-out" inspect
+          cp "${IPA}" "${GITHUB_WORKSPACE}/adhoc-out/TinyScribe-adhoc-${MARKETING_VERSION}-${BUILD_NUMBER}.ipa"
+          cd inspect && unzip -q "${IPA}"
+          APP="$(ls -d Payload/*.app | head -1)"
+          echo "Bundle: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP}/Info.plist") $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP}/Info.plist") ($(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${APP}/Info.plist"))"
+          codesign -dvv "${APP}" 2>&1 | grep -E 'Authority|Identifier|TeamIdentifier' || true
+          security cms -D -i "${APP}/embedded.mobileprovision" > profile.plist
+          echo "Profile name: $(/usr/libexec/PlistBuddy -c 'Print :Name' profile.plist)"
+          echo "Profile expiry: $(/usr/libexec/PlistBuddy -c 'Print :ExpirationDate' profile.plist)"
+          echo "get-task-allow: $(/usr/libexec/PlistBuddy -c 'Print :Entitlements:get-task-allow' profile.plist || true)"
+          echo "Provisioned devices:"
+          /usr/libexec/PlistBuddy -c 'Print :ProvisionedDevices' profile.plist || echo "(none listed)"
+          cd ..
+          ls -la "${GITHUB_WORKSPACE}/adhoc-out"
+
+      - name: Upload Ad Hoc IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyscribe-adhoc-ipa
+          path: adhoc-out/*.ipa
+          if-no-files-found: error
+
+      - name: Clean up temporary API key
+        if: always()
+        run: rm -f "${RUNNER_TEMP}"/AuthKey_*.p8
