@@ -2,7 +2,7 @@ import SwiftUI
 
 @main
 struct TinyScribeApp: App {
-    @Environment(\.scenePhase) private var scenePhase
+    @Environment(.scenePhase) private var scenePhase
     @State private var modelManager = ModelManager()
     @State private var transcriptStore = TranscriptStore()
     @State private var correctionService = TranscriptCorrectionService()
@@ -10,7 +10,7 @@ struct TinyScribeApp: App {
     @State private var promptStore = CustomPromptStore()
     @State private var entitlementManager = EntitlementManager()
     @State private var actionBus = AppActionBus.shared
-    @State private var selectedTab: AppTab = .record
+    @State private var selectedTab: AppTab = .library
     private let engine = TinyASREngine()
 
     init() {
@@ -32,6 +32,7 @@ struct TinyScribeApp: App {
                 actionBus: actionBus,
                 selectedTab: $selectedTab
             )
+            .tint(TSTheme.aiIndigo)
             .onChange(of: scenePhase) { _, phase in
                 // Recording is intentionally independent of scene changes.
                 switch phase {

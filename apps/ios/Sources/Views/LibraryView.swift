@@ -8,6 +8,9 @@ struct LibraryView: View {
     let promptStore: CustomPromptStore
     let entitlementManager: EntitlementManager
     let openModelsTab: () -> Void
+    var openRecordTab: () -> Void = {}
+    var openImportTab: () -> Void = {}
+
     @State private var searchText = ""
     @State private var folderFilter: TranscriptFolderFilter = .all
     @State private var selectedTag: String?
@@ -22,40 +25,45 @@ struct LibraryView: View {
         transcriptStore.filtered(query: searchText, folder: folderFilter, tag: selectedTag)
     }
 
-    private var filterTitle: String {
-        switch folderFilter {
-        case .all: return "全部记录"
-        case .unfiled: return "未归档"
-        case .folder(let id): return transcriptStore.folder(id: id)?.name ?? "全部记录"
-        }
+    private func count(for filter: TranscriptFolderFilter) -> Int {
+        transcriptStore.filtered(query: "", folder: filter, tag: nil).count
     }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                filterBar
-                recordList
+            ZStack(alignment: .bottom) {
+                TSTheme.canvas.ignoresSafeArea()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        editorialHeader
+                        searchField
+                        filterPillsSection
+
+                        if items.isEmpty {
+                            emptyStateCard
+                                .padding(.top, 12)
+                        } else {
+                            LazyVStack(spacing: 12) {
+                                ForEach(items) { record in
+                                    recordCardContainer(record)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, isSelecting ? 156 : 104)
+                }
+
                 if isSelecting {
                     selectionBar
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 88)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .navigationTitle("转录记录")
-            .searchable(text: $searchText, prompt: "搜索标题、转写正文、标签或说话人")
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        showFolders = true
-                    } label: {
-                        Image(systemName: "folder.badge.gearshape")
-                    }
-                    .accessibilityLabel("管理文件夹")
-
-                    Button(isSelecting ? "完成" : "选择") {
-                        isSelecting.toggle()
-                        selection.removeAll()
-                    }
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showFolders) {
                 FolderManagementView(transcriptStore: transcriptStore)
             }
@@ -86,270 +94,609 @@ struct LibraryView: View {
         }
     }
 
-    private var filterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+    // MARK: - Editorial Header
+
+    private var editorialHeader: some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text("声记")
+                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                        .foregroundStyle(TSTheme.inkPrimary)
+
+                    TSBadge(
+                        text: "100% 本地",
+                        systemImage: "lock.shield.fill",
+                        tint: TSTheme.privacyGreen
+                    )
+                }
+
+                Text("\(transcriptStore.records.count) 条离线笔记 · 数据仅存于本机")
+                    .font(.caption)
+                    .foregroundStyle(TSTheme.inkSecondary)
+            }
+
+            Spacer()
+
             HStack(spacing: 8) {
+                headerIconButton(systemImage: "folder.badge.plus", label: "新建文件夹") {
+                    pendingMoveIDs = []
+                    showNewFolder = true
+                }
+
+                headerIconButton(systemImage: "folder", label: "管理文件夹") {
+                    showFolders = true
+                }
+
+                Button {
+                    TSHaptics.impact(.light)
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isSelecting.toggle()
+                        selection.removeAll()
+                    }
+                } label: {
+                    Text(isSelecting ? "完成" : "选择")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isSelecting ? .white : TSTheme.inkPrimary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(isSelecting ? AnyShapeStyle(TSTheme.aiGradient) : AnyShapeStyle(TSTheme.surface))
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(isSelecting ? Color.clear : TSTheme.border, lineWidth: 0.8)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    private func headerIconButton(systemImage: String, label: String, action: @escaping () -> Void) -> some View {
+        Button {
+            TSHaptics.impact(.light)
+            action()
+        } label: {
+            Image(systemName: systemImage)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(TSTheme.inkPrimary)
+                .frame(width: 34, height: 34)
+                .background(TSTheme.surface, in: Circle())
+                .overlay(Circle().strokeBorder(TSTheme.border, lineWidth: 0.8))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    // MARK: - Search Field
+
+    private var searchField: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(TSTheme.inkTertiary)
+
+            TextField("搜索标题、转写正文、标签或说话人", text: $searchText)
+                .font(.subheadline)
+                .foregroundStyle(TSTheme.inkPrimary)
+                .submitLabel(.search)
+
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(TSTheme.inkTertiary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(TSTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(TSTheme.border, lineWidth: 0.8)
+        )
+    }
+
+    // MARK: - Folder & Tag Pills
+
+    private var filterPillsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    folderPill(
+                        title: "全部",
+                        count: transcriptStore.records.count,
+                        systemImage: "tray.full.fill",
+                        isSelected: folderFilter == .all
+                    ) {
+                        folderFilter = .all
+                    }
+
+                    folderPill(
+                        title: "未归档",
+                        count: count(for: .unfiled),
+                        systemImage: "tray",
+                        isSelected: folderFilter == .unfiled
+                    ) {
+                        folderFilter = .unfiled
+                    }
+
+                    ForEach(transcriptStore.folders) { folder in
+                        folderPill(
+                            title: folder.name,
+                            count: count(for: .folder(folder.id)),
+                            systemImage: "folder.fill",
+                            isSelected: folderFilter == .folder(folder.id)
+                        ) {
+                            folderFilter = .folder(folder.id)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
+            if !transcriptStore.allTags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if selectedTag != nil {
+                            Button {
+                                selectedTag = nil
+                            } label: {
+                                Label("全部标签", systemImage: "xmark")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(TSTheme.inkSecondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(TSTheme.surfaceSecondary, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        ForEach(Array(transcriptStore.allTags.enumerated()), id: \.element) { idx, tag in
+                            let tint = TSTheme.speakerPalette[idx % TSTheme.speakerPalette.count]
+                            let active = selectedTag == tag
+                            Button {
+                                TSHaptics.impact(.light)
+                                selectedTag = active ? nil : tag
+                            } label: {
+                                Text("#\(tag)")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(active ? .white : tint)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(active ? tint : tint.opacity(0.12))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func folderPill(
+        title: String,
+        count: Int,
+        systemImage: String,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            TSHaptics.impact(.light)
+            withAnimation(.easeInOut(duration: 0.16)) {
+                action()
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                Text("\(count)")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        Capsule().fill(isSelected ? Color.white.opacity(0.22) : TSTheme.surfaceSecondary)
+                    )
+            }
+            .foregroundStyle(isSelected ? .white : TSTheme.inkPrimary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(isSelected ? AnyShapeStyle(TSTheme.aiGradient) : AnyShapeStyle(TSTheme.surface))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(isSelected ? Color.clear : TSTheme.border, lineWidth: 0.8)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Note Card Container
+
+    @ViewBuilder
+    private func recordCardContainer(_ record: TranscriptRecord) -> some View {
+        if isSelecting {
+            let isChecked = selection.contains(record.id)
+            Button {
+                TSHaptics.impact(.light)
+                if isChecked {
+                    selection.remove(record.id)
+                } else {
+                    selection.insert(record.id)
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(isChecked ? TSTheme.aiIndigo : TSTheme.inkTertiary)
+                    TranscriptNoteCard(
+                        record: record,
+                        folderName: transcriptStore.folder(id: record.folderID)?.name
+                    )
+                }
+            }
+            .buttonStyle(.plain)
+        } else {
+            NavigationLink {
+                TranscriptDetailView(
+                    record: record,
+                    transcriptStore: transcriptStore,
+                    modelManager: modelManager,
+                    correctionService: correctionService,
+                    vocabularyStore: vocabularyStore,
+                    promptStore: promptStore,
+                    entitlementManager: entitlementManager,
+                    openModelsTab: openModelsTab
+                )
+            } label: {
+                TranscriptNoteCard(
+                    record: record,
+                    folderName: transcriptStore.folder(id: record.folderID)?.name
+                )
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                Button {
+                    transcriptStore.togglePin(record)
+                } label: {
+                    Label(record.isPinned ? "取消置顶" : "置顶笔记", systemImage: record.isPinned ? "pin.slash" : "pin")
+                }
+
                 Menu {
                     Button {
-                        folderFilter = .all
-                    } label: {
-                        Label("全部记录", systemImage: "tray.full")
-                    }
-                    Button {
-                        folderFilter = .unfiled
+                        move([record.id], to: nil)
                     } label: {
                         Label("未归档", systemImage: "tray")
                     }
                     ForEach(transcriptStore.folders) { folder in
                         Button {
-                            folderFilter = .folder(folder.id)
+                            move([record.id], to: folder.id)
                         } label: {
                             Label(folder.name, systemImage: "folder")
                         }
                     }
                     Divider()
                     Button {
-                        pendingMoveIDs = []
+                        pendingMoveIDs = [record.id]
                         showNewFolder = true
                     } label: {
-                        Label("新建文件夹", systemImage: "folder.badge.plus")
+                        Label("新建文件夹…", systemImage: "folder.badge.plus")
                     }
                 } label: {
-                    filterChip(filterTitle, systemImage: "folder.fill", active: folderFilter != .all)
+                    Label("移动到文件夹", systemImage: "folder")
                 }
 
-                Menu {
-                    Button("全部标签") { selectedTag = nil }
-                    ForEach(transcriptStore.allTags, id: \.self) { tag in
-                        Button {
-                            selectedTag = tag
-                        } label: {
-                            Label(tag, systemImage: selectedTag == tag ? "checkmark" : "tag")
-                        }
-                    }
+                Divider()
+
+                Button(role: .destructive) {
+                    transcriptStore.delete(record)
                 } label: {
-                    filterChip(selectedTag.map { "#\($0)" } ?? "全部标签", systemImage: "tag", active: selectedTag != nil)
-                }
-
-                if folderFilter != .all || selectedTag != nil {
-                    Button("清除筛选") {
-                        folderFilter = .all
-                        selectedTag = nil
-                    }
-                    .font(.caption)
+                    Label("删除记录", systemImage: "trash")
                 }
             }
-            .padding(.horizontal)
-            .padding(.vertical, 8)
         }
     }
 
-    private func filterChip(_ title: String, systemImage: String, active: Bool) -> some View {
-        Label(title, systemImage: systemImage)
-            .font(.subheadline.weight(.medium))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(active ? Color.accentColor.opacity(0.16) : Color(.secondarySystemGroupedBackground), in: Capsule())
-    }
+    // MARK: - Empty State Card
 
-    @ViewBuilder
-    private var recordList: some View {
-        if items.isEmpty {
-            ContentUnavailableView {
-                Label(searchText.isEmpty && folderFilter == .all && selectedTag == nil ? "暂无转录记录" : "未找到匹配记录", systemImage: "text.bubble")
-            } description: {
-                Text(searchText.isEmpty && folderFilter == .all && selectedTag == nil ? "录音或导入音视频后，转录内容会自动保存在这里。" : "尝试更换搜索关键词或筛选条件。")
+    private var emptyStateCard: some View {
+        let isFiltered = !searchText.isEmpty || folderFilter != .all || selectedTag != nil
+        return VStack(spacing: 16) {
+            ZStack {
+                Circle()
+                    .fill(TSTheme.aiIndigo.opacity(0.12))
+                    .frame(width: 68, height: 68)
+                Image(systemName: isFiltered ? "magnifyingglass" : "waveform.and.mic")
+                    .font(.system(size: 28, weight: .semibold))
+                    .foregroundStyle(TSTheme.aiIndigo)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            List {
-                ForEach(items) { record in
-                    if isSelecting {
-                        Button {
-                            if selection.contains(record.id) {
-                                selection.remove(record.id)
-                            } else {
-                                selection.insert(record.id)
-                            }
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: selection.contains(record.id) ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(Color.accentColor)
-                                row(record)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                    } else {
-                        NavigationLink {
-                            TranscriptDetailView(
-                                record: record,
-                                transcriptStore: transcriptStore,
-                                modelManager: modelManager,
-                                correctionService: correctionService,
-                                vocabularyStore: vocabularyStore,
-                                promptStore: promptStore,
-                                entitlementManager: entitlementManager,
-                                openModelsTab: openModelsTab
-                            )
-                        } label: {
-                            row(record)
-                        }
-                        .contextMenu {
-                            destinationMenu(ids: [record.id])
-                        }
-                        .swipeActions(edge: .leading) {
-                            Button {
-                                transcriptStore.togglePin(record)
-                            } label: {
-                                Label(record.isPinned ? "取消置顶" : "置顶", systemImage: record.isPinned ? "pin.slash" : "pin")
-                            }
-                            .tint(.orange)
-                        }
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) {
-                                transcriptStore.delete(record)
-                            } label: {
-                                Label("删除", systemImage: "trash")
-                            }
-                        }
+
+            VStack(spacing: 6) {
+                Text(isFiltered ? "未找到匹配的记录" : "开始你的第一条离线语音笔记")
+                    .font(.headline)
+                    .foregroundStyle(TSTheme.inkPrimary)
+                Text(
+                    isFiltered
+                        ? "尝试更换搜索关键词或清除文件夹、标签筛选条件。"
+                        : "端侧实时转写、自动纠错与摘要待办，所有音频与文字全程留在本机。"
+                )
+                .font(.subheadline)
+                .foregroundStyle(TSTheme.inkSecondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 8)
+            }
+
+            if isFiltered {
+                Button {
+                    searchText = ""
+                    folderFilter = .all
+                    selectedTag = nil
+                } label: {
+                    Text("清除所有筛选")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(TSGradientButtonStyle())
+            } else {
+                HStack(spacing: 10) {
+                    Button {
+                        TSHaptics.impact(.medium)
+                        openRecordTab()
+                    } label: {
+                        Label("开始离线录音", systemImage: "mic.fill")
                     }
+                    .buttonStyle(TSGradientButtonStyle(gradient: TSTheme.recordGradient))
+
+                    Button {
+                        TSHaptics.impact(.light)
+                        openImportTab()
+                    } label: {
+                        Label("导入音视频", systemImage: "square.and.arrow.down")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(TSTheme.inkPrimary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .background(TSTheme.surfaceSecondary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .listStyle(.insetGrouped)
         }
+        .frame(maxWidth: .infinity)
+        .tsCardStyle(cornerRadius: TSTheme.radiusLarge, padding: 26)
     }
 
-    private func row(_ record: TranscriptRecord) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            TranscriptRowView(record: record)
-            if transcriptStore.folder(id: record.folderID) != nil || !record.tags.isEmpty {
-                HStack(spacing: 8) {
-                    if let folder = transcriptStore.folder(id: record.folderID) {
-                        Label(folder.name, systemImage: "folder")
-                    }
-                    if !record.tags.isEmpty {
-                        Text(record.tags.map { "#\($0)" }.joined(separator: " "))
-                    }
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            }
-        }
-    }
+    // MARK: - Batch Selection Bar
 
     private var selectionBar: some View {
-        HStack {
-            Button(selection.count == items.count ? "取消全选" : "全选") {
-                if selection.count == items.count {
-                    selection.removeAll()
-                } else {
-                    selection = Set(items.map(\.id))
-                }
-            }
+        HStack(spacing: 12) {
+            Text("已选 \(selection.count) 项")
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(TSTheme.inkPrimary)
+
             Spacer()
+
             Menu {
-                destinationMenu(ids: selection)
+                Button {
+                    move(selection, to: nil)
+                } label: {
+                    Label("未归档", systemImage: "tray")
+                }
+                ForEach(transcriptStore.folders) { folder in
+                    Button {
+                        move(selection, to: folder.id)
+                    } label: {
+                        Label(folder.name, systemImage: "folder")
+                    }
+                }
+                Divider()
+                Button {
+                    pendingMoveIDs = selection
+                    showNewFolder = true
+                } label: {
+                    Label("新建文件夹并移入…", systemImage: "folder.badge.plus")
+                }
             } label: {
-                Label("归档到文件夹（\(selection.count)）", systemImage: "folder")
+                Label("移至文件夹", systemImage: "folder")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(TSTheme.aiIndigo)
+            }
+            .disabled(selection.isEmpty)
+
+            Button(role: .destructive) {
+                for id in selection {
+                    if let record = transcriptStore.records.first(where: { $0.id == id }) {
+                        transcriptStore.delete(record)
+                    }
+                }
+                selection.removeAll()
+                isSelecting = false
+            } label: {
+                Label("删除", systemImage: "trash")
+                    .font(.subheadline.weight(.semibold))
             }
             .disabled(selection.isEmpty)
         }
-        .padding()
-        .background(.bar)
-    }
-
-    @ViewBuilder
-    private func destinationMenu(ids: Set<UUID>) -> some View {
-        ForEach(transcriptStore.folders) { folder in
-            Button {
-                move(ids, to: folder.id)
-            } label: {
-                Label(folder.name, systemImage: "folder")
-            }
-        }
-        Button {
-            move(ids, to: nil)
-        } label: {
-            Label("移至未归档", systemImage: "tray")
-        }
-        Button {
-            pendingMoveIDs = ids
-            showNewFolder = true
-        } label: {
-            Label("新建文件夹并归档", systemImage: "folder.badge.plus")
-        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(TSTheme.border, lineWidth: 0.8)
+        )
+        .shadow(color: .black.opacity(0.12), radius: 12, x: 0, y: 4)
     }
 
     private func move(_ ids: Set<UUID>, to folderID: UUID?) {
-        transcriptStore.moveRecords(ids: ids, to: folderID)
-        if isSelecting {
-            selection.removeAll()
-            isSelecting = false
-        }
+        transcriptStore.moveRecords(ids, toFolder: folderID)
+        selection.removeAll()
+        isSelecting = false
     }
 }
 
-struct FolderManagementView: View {
+// MARK: - Rich Note Card
+
+private struct TranscriptNoteCard: View {
+    let record: TranscriptRecord
+    let folderName: String?
+
+    private var previewInfo: (text: String, badge: String?, tint: Color) {
+        if let summary = record.summaryText?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            return (summary, "AI 摘要", TSTheme.aiIndigo)
+        }
+        if let corrected = record.correctedText?.trimmingCharacters(in: .whitespacesAndNewlines), !corrected.isEmpty {
+            return (corrected, "AI 修正", TSTheme.aiViolet)
+        }
+        return (record.fullText.trimmingCharacters(in: .whitespacesAndNewlines), nil, TSTheme.inkSecondary)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Top Row: Pin + Title + Duration Pill
+            HStack(alignment: .center, spacing: 6) {
+                if record.isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(TSTheme.warmAmber)
+                }
+
+                Text(record.title)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(TSTheme.inkPrimary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 4) {
+                    Image(systemName: record.sourceType == .microphone ? "waveform" : "doc.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(TranscriptExporter.formatClock(record.duration))
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                }
+                .foregroundStyle(TSTheme.inkSecondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(TSTheme.surfaceSecondary, in: Capsule())
+            }
+
+            // Middle Preview (2 lines)
+            let preview = previewInfo
+            if !preview.text.isEmpty {
+                Text(preview.text)
+                    .font(.subheadline)
+                    .foregroundStyle(TSTheme.inkSecondary)
+                    .lineSpacing(3)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+
+            // Footer: Badges, Speakers, Tags & Date
+            HStack(spacing: 6) {
+                if let badge = preview.badge {
+                    TSBadge(text: badge, systemImage: "sparkles", tint: preview.tint)
+                }
+
+                if !record.speakers.isEmpty {
+                    TSBadge(
+                        text: "\(record.speakers.count) 人",
+                        systemImage: "person.2.fill",
+                        tint: TSTheme.warmAmber
+                    )
+                }
+
+                if let folderName {
+                    TSBadge(text: folderName, systemImage: "folder.fill", tint: TSTheme.inkSecondary)
+                }
+
+                ForEach(Array(record.tags.prefix(2).enumerated()), id: \.element) { idx, tag in
+                    let tint = TSTheme.speakerPalette[idx % TSTheme.speakerPalette.count]
+                    Text("#\(tag)")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(tint)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Text(record.createdAt, format: .dateTime.month(.abbreviated).day().hour().minute())
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(TSTheme.inkTertiary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .tsCardStyle(cornerRadius: TSTheme.radiusMedium, padding: 15)
+    }
+}
+
+// MARK: - Folder Management Sheet
+
+private struct FolderManagementView: View {
     let transcriptStore: TranscriptStore
     @Environment(\.dismiss) private var dismiss
     @State private var newName = ""
-    @State private var renaming: Folder?
+    @State private var renaming: TranscriptFolder?
     @State private var renameText = ""
-    @State private var deleting: Folder?
+    @State private var deleting: TranscriptFolder?
 
     var body: some View {
         NavigationStack {
-            List {
+            Form {
                 Section("新建文件夹") {
                     HStack {
-                        TextField("例如：项目会议", text: $newName)
-                        Button("添加") {
+                        TextField("输入文件夹名称", text: $newName)
+                        Button("创建") {
                             if transcriptStore.createFolder(name: newName) != nil {
                                 newName = ""
                             }
                         }
                         .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                }
-                Section {
-                    if transcriptStore.folders.isEmpty {
-                        Text("还没有文件夹").foregroundStyle(.secondary)
+                    if let error = transcriptStore.organizationError {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.red)
                     }
-                    ForEach(transcriptStore.folders) { folder in
-                        HStack {
-                            Label(folder.name, systemImage: "folder")
-                            Spacer()
-                            Text("\(transcriptStore.records.filter { $0.folderID == folder.id }.count)")
-                                .foregroundStyle(.secondary)
-                            Menu {
+                }
+
+                Section("已有文件夹") {
+                    if transcriptStore.folders.isEmpty {
+                        Text("还没有文件夹")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(transcriptStore.folders) { folder in
+                            HStack {
+                                Label(folder.name, systemImage: "folder.fill")
+                                    .foregroundStyle(TSTheme.inkPrimary)
+                                Spacer()
                                 Button("重命名") {
                                     renameText = folder.name
                                     renaming = folder
                                 }
-                                Button("删除文件夹", role: .destructive) {
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                                Button(role: .destructive) {
                                     deleting = folder
+                                } label: {
+                                    Image(systemName: "trash")
                                 }
-                            } label: {
-                                Image(systemName: "ellipsis.circle")
-                            }
-                            .accessibilityLabel("管理 \(folder.name)")
-                        }
-                        .swipeActions {
-                            Button(role: .destructive) {
-                                deleting = folder
-                            } label: {
-                                Label("删除", systemImage: "trash")
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("删除文件夹 \(folder.name)")
                             }
                         }
                     }
-                } header: {
-                    Text("我的文件夹")
-                } footer: {
-                    Text("删除文件夹不会删除其中的转录记录，这些记录会移至未归档。")
-                }
-                if let error = transcriptStore.organizationError {
-                    Text(error).foregroundStyle(.red)
                 }
             }
             .navigationTitle("管理文件夹")
@@ -384,59 +731,5 @@ struct FolderManagementView: View {
                 Text("其中的转录记录会保留并移至未归档。")
             }
         }
-    }
-}
-
-private struct TranscriptRowView: View {
-    let record: TranscriptRecord
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                if record.isPinned {
-                    Image(systemName: "pin.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                }
-                Text(record.title)
-                    .font(.headline)
-                    .lineLimit(1)
-                Spacer()
-                if record.hasSummary {
-                    Label("摘要", systemImage: "list.bullet.rectangle.portrait")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.teal.opacity(0.14), in: Capsule())
-                        .foregroundStyle(.teal)
-                }
-                if record.hasCorrection {
-                    Label("AI 修正", systemImage: "sparkles")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.indigo.opacity(0.14), in: Capsule())
-                        .foregroundStyle(.indigo)
-                }
-            }
-
-            let preview = record.correctedText ?? record.fullText
-            if !preview.isEmpty {
-                Text(preview)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-
-            HStack(spacing: 10) {
-                Label(TranscriptExporter.formatClock(record.duration), systemImage: "clock")
-                Label(ModelCatalog.languageLabel(for: record.languageCode), systemImage: "globe")
-                Spacer()
-                Text(record.createdAt, style: .date)
-            }
-            .font(.caption)
-            .foregroundStyle(.tertiary)
-        }
-        .padding(.vertical, 4)
     }
 }
