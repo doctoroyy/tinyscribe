@@ -263,7 +263,7 @@ struct TranscriptDetailView: View {
     private func exportFormatLabel(for fmt: ExportFormat) -> some View {
         let locked = fmt.requiresPro && !entitlementManager.isPro
         return Label(
-            locked ? "导出 \(fmt.title) (Pro)" : "导出 \(fmt.title)",
+            locked ? "导出 \(fmt.rawValue.uppercased()) (Pro)" : "导出 \(fmt.rawValue.uppercased())",
             systemImage: locked ? "lock.fill" : "square.and.arrow.up"
         )
     }
