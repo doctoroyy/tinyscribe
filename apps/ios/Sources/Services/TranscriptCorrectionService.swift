@@ -362,9 +362,23 @@ public final class TranscriptCorrectionService {
         try await gate.waitUntilAllowed { [weak self] in
             self?.deferred()
         }
+        try Task.checkCancellation()
         if isDeferredUntilForeground {
             isDeferredUntilForeground = false
         }
+        ForegroundLeaseRestoration.restore(
+            correctionLease,
+            canRunInBackground: UIApplication.shared.applicationState != .background
+        )
+    }
+
+    /// Allows tests to exercise the same defer/resume path without loading an LLM.
+    func setCorrectionLeaseForTesting(_ lease: BackgroundTaskLease?) {
+        correctionLease = lease
+    }
+
+    func runInForegroundForTesting<T>(_ operation: () async throws -> T) async throws -> T {
+        try await runInForeground(resumeMessage: "测试", operation: operation)
     }
 
     private func runInForeground<T>(
@@ -587,5 +601,14 @@ public final class TranscriptCorrectionService {
             elapsedSeconds: elapsed,
             completedAt: Date()
         )
+    }
+}
+
+@MainActor
+enum ForegroundLeaseRestoration {
+    /// BackgroundTaskLease.begin() is idempotent while an assertion is still active.
+    static func restore(_ lease: BackgroundTaskLease?, canRunInBackground: Bool) {
+        guard canRunInBackground, let lease else { return }
+        lease.begin()
     }
 }

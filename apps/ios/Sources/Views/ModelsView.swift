@@ -103,6 +103,25 @@ struct ModelsView: View {
                     Text("支持通过 iPhone 操作按钮、快捷指令或 Siri 触发「开始语音转写」，也可从苹果语音备忘录 / 文件直接分享导入。")
                 }
 
+                // Storage & summary
+                Section {
+                    HStack {
+                        Label("已占用本地空间", systemImage: "internaldrive")
+                        Spacer()
+                        Text(ByteCountFormatter.string(fromByteCount: modelManager.totalStorageBytes, countStyle: .file))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    HStack {
+                        Label("语音模型 / 修正大模型", systemImage: "cpu")
+                        Spacer()
+                        Text("\(modelManager.installedModelIDs.count) 语种 · \(modelManager.installedLLMModelIDs.count) LLM")
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("端侧引擎概览")
+                }
+
                 // Local LLM correction section
                 Section {
                     Toggle("录音 / 导入结束后自动 AI 修正", isOn: $modelManager.autoCorrectionEnabled)
@@ -121,6 +140,16 @@ struct ModelsView: View {
                             }
                         }
                     }
+
+                    if modelManager.hasAnyLLMInstalled {
+                        Button(role: .none) {
+                            Task { await correctionService.unloadModel() }
+                        } label: {
+                            Label("立即释放大模型显存/内存", systemImage: "memorychip")
+                                .font(.subheadline)
+                        }
+                        .disabled(correctionService.isCorrecting || correctionService.isSummarizing)
+                    }
                 } header: {
                     Text("端侧本地修正大模型（llama.cpp）")
                 } footer: {
@@ -131,6 +160,15 @@ struct ModelsView: View {
                 Section {
                     ForEach(filteredASRModels) { spec in
                         ASRModelRowView(spec: spec, modelManager: modelManager)
+                            .swipeActions(edge: .trailing) {
+                                if modelManager.installedModelIDs.contains(spec.id) {
+                                    Button(role: .destructive) {
+                                        modelManager.deleteModel(spec)
+                                    } label: {
+                                        Label("删除", systemImage: "trash")
+                                    }
+                                }
+                            }
                     }
                 } header: {
                     Text("语音识别语言包（TinyASR）")

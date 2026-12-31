@@ -23,7 +23,7 @@ struct ImportView: View {
     @State private var detectedLanguageInfo: String?
     @State private var errorMessage: String?
     @State private var completedRecords: [TranscriptRecord] = []
-    @State private var activeTask: Task<Void, Never>?
+    @State private var importQueue = ImportQueue()
     @State private var showPaywall = false
     @State private var paywallFeature: ProFeature?
 
@@ -100,10 +100,42 @@ struct ImportView: View {
     }
 
     private func startBatch(urls: [URL], needsSecurityScope: Bool) {
-        activeTask?.cancel()
-        activeTask = Task {
-            await processBatch(urls: urls, needsSecurityScope: needsSecurityScope)
-        }
+        importQueue.enqueue(
+            urls,
+            needsSecurityScope: needsSecurityScope,
+            onStart: {
+                isProcessing = true
+                completedRecords = []
+                batchIndex = 0
+                progress = 0
+                errorMessage = nil
+                detectedLanguageInfo = nil
+            },
+            process: { item, idx in
+                batchTotal = importQueue.total
+                batchIndex = idx + 1
+                let fileBaseProgress = Double(idx) / Double(max(1, batchTotal))
+                let fileSpan = 1.0 / Double(max(1, batchTotal))
+                if let record = await processSingleFile(
+                    sourceURL: item.url,
+                    needsSecurityScope: item.needsSecurityScope,
+                    progressBase: fileBaseProgress,
+                    progressSpan: fileSpan
+                ) {
+                    completedRecords.append(record)
+                }
+            },
+            onFinish: { cancelled in
+                isProcessing = false
+                if cancelled {
+                    statusText = "已取消导入"
+                } else {
+                    progress = 1.0
+                    statusText = "全部导入完成"
+                }
+            }
+        )
+        batchTotal = importQueue.total
     }
 
     private var emptyModelCard: some View {
@@ -185,8 +217,7 @@ struct ImportView: View {
                             .foregroundStyle(.secondary)
                     }
                     Button("取消导入", role: .destructive) {
-                        activeTask?.cancel()
-                        isProcessing = false
+                        importQueue.cancel()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -259,35 +290,6 @@ struct ImportView: View {
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
     }
 
-    private func processBatch(urls: [URL], needsSecurityScope: Bool) async {
-        isProcessing = true
-        completedRecords = []
-        batchTotal = urls.count
-        batchIndex = 0
-        progress = 0
-        errorMessage = nil
-        detectedLanguageInfo = nil
-        defer { isProcessing = false }
-
-        for (idx, url) in urls.enumerated() {
-            if Task.isCancelled { break }
-            batchIndex = idx + 1
-            let fileBaseProgress = Double(idx) / Double(max(1, urls.count))
-            let fileSpan = 1.0 / Double(max(1, urls.count))
-
-            if let record = await processSingleFile(
-                sourceURL: url,
-                needsSecurityScope: needsSecurityScope,
-                progressBase: fileBaseProgress,
-                progressSpan: fileSpan
-            ) {
-                completedRecords.append(record)
-            }
-        }
-        progress = 1.0
-        statusText = "全部导入完成"
-    }
-
     private func processSingleFile(
         sourceURL: URL,
         needsSecurityScope: Bool,
@@ -315,8 +317,12 @@ struct ImportView: View {
             var targetLang = modelManager.selectedLanguageCode
             if useAutoDetect && modelManager.hasLID {
                 statusText = "正在自动检测语种…"
-                if let detected = await engine.detectLanguage(pcm16k: decoded.samples16k, candidates: modelManager.installedLanguages),
-                   modelManager.modelSpec(supporting: detected.language) != nil {
+                if let detected = try await engine.loadAndDetectLanguage(
+                    pcm16k: decoded.samples16k,
+                    candidates: modelManager.installedLanguages,
+                    lidURL: modelManager.lidURL,
+                    vadURL: modelManager.hasVAD ? modelManager.vadURL : nil
+                ), modelManager.modelSpec(supporting: detected.language) != nil {
                     targetLang = detected.language
                     let pct = Int((detected.probability * 100).rounded())
                     detectedLanguageInfo = "检测到语种：\(ModelCatalog.languageLabel(for: targetLang)) (\(pct)%)"

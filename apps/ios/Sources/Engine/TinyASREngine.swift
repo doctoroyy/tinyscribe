@@ -363,3 +363,42 @@ public actor TinyASREngine {
         }
     }
 }
+
+enum ImportLanguageDetector {
+    @MainActor
+    static func detect<T>(
+        load: () async throws -> Void,
+        detect: () async -> T?
+    ) async throws -> T? {
+        try Task.checkCancellation()
+        try await load()
+        try Task.checkCancellation()
+        let result = await detect()
+        try Task.checkCancellation()
+        return result
+    }
+}
+
+extension TinyASREngine {
+    nonisolated func loadAndDetectLanguage(
+        pcm16k: [Float],
+        candidates: [String],
+        lidURL: URL,
+        vadURL: URL?
+    ) async throws -> (language: String, probability: Float)? {
+        let box = try await ImportLanguageDetector.detect(
+            load: { try await self.loadLanguageID(lidURL: lidURL, vadURL: vadURL) },
+            detect: { () async -> ImportDetectedLanguage? in
+                guard let found = await self.detectLanguage(pcm16k: pcm16k, candidates: candidates) else { return nil }
+                return ImportDetectedLanguage(language: found.language, probability: found.probability)
+            }
+        )
+        guard let box else { return nil }
+        return (language: box.language, probability: box.probability)
+    }
+}
+
+struct ImportDetectedLanguage: Sendable {
+    let language: String
+    let probability: Float
+}
