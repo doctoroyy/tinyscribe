@@ -1,9 +1,10 @@
+import SwiftUI
 
 // MARK: - Transcript Segment Row
 
 /// One dialogue segment. Receives a plain isActive flag so that playback progress ticks never
 /// invalidate it; only the row that becomes active / inactive is re-rendered when the segment changes.
-private struct TranscriptSegmentRow: View, Equatable {
+struct TranscriptSegmentRow: View, Equatable {
     let segment: TranscriptSegment
     let isActive: Bool
     let speakerColor: Color
