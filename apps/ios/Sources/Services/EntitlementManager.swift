@@ -104,7 +104,7 @@ public final class EntitlementManager {
     private let defaults: UserDefaults
     private let internalOverrideKey: String
     private var simulatedLiveProductCount: Int?
-    private var transactionUpdatesTask: Task<Void, Never>?
+    nonisolated(unsafe) private var transactionUpdatesTask: Task<Void, Never>?
 
     public init(
         defaults: UserDefaults = .standard,

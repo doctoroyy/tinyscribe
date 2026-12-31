@@ -315,7 +315,8 @@ struct ImportView: View {
             var targetLang = modelManager.selectedLanguageCode
             if useAutoDetect && modelManager.hasLID {
                 statusText = "正在自动检测语种…"
-                if let detected = try? await engine.detectLanguage(pcm16k: decoded.samples16k, lidURL: modelManager.lidURL),
+                try? await engine.loadLID(url: modelManager.lidURL)
+                if let detected = try? await engine.detectLanguage(pcm16k: decoded.samples16k, candidates: modelManager.installedLanguages),
                    modelManager.modelSpec(supporting: detected.language) != nil {
                     targetLang = detected.language
                     detectedLanguageInfo = "检测到语种：\(ModelCatalog.languageLabel(for: targetLang)) (\(Int(detected.confidence * 100))%)"
