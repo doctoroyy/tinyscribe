@@ -69,26 +69,26 @@ jobs:
           bash apps/ios/scripts/ci_app_store.sh audit "${ARCHIVE_PATH}"
 
           cat > "${PLIST_PATH}" <<'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
 <dict>
-            <key>destination</key>
-            <string>export</string>
-            <key>manageAppVersionAndBuildNumber</key>
-  <false/>
-            <key>method</key>
-            <string>release-testing</string>
-            <key>signingStyle</key>
-            <string>automatic</string>
-            <key>teamID</key>
-            <string>JM3HNWA799</string>
-            <key>stripSwiftSymbols</key>
-  <true/>
-            <key>thinning</key>
-            <string><none></string>
+	<key>destination</key>
+	<string>export</string>
+	<key>manageAppVersionAndBuildNumber</key>
+	<false/>
+	<key>method</key>
+	<string>release-testing</string>
+	<key>signingStyle</key>
+	<string>automatic</string>
+	<key>teamID</key>
+	<string>JM3HNWA799</string>
+	<key>stripSwiftSymbols</key>
+	<true/>
+	<key>thinning</key>
+	<string><none></string>
 </dict>
-          </plist>
+</plist>
 EOF
 
           APP_STORE_CONNECT_API_KEY_PATH="${KEY_PATH}" \
