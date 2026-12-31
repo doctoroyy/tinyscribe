@@ -65,6 +65,19 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
     public var notes: String
     public var isPinned: Bool
 
+    // On-device LLM post-processing / correction metadata (optional for v1.0.0 backward compatibility)
+    public var correctedText: String?
+    public var correctionMode: CorrectionMode?
+    public var correctionModelID: String?
+    public var correctionModelName: String?
+    public var correctedAt: Date?
+    public var correctionLatencySeconds: Double?
+
+    public var hasCorrection: Bool {
+        guard let c = correctedText?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return !c.isEmpty
+    }
+
     public init(
         id: UUID = UUID(),
         title: String,
@@ -78,7 +91,13 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
         segments: [TranscriptSegment]? = nil,
         fullText: String? = nil,
         notes: String = "",
-        isPinned: Bool = false
+        isPinned: Bool = false,
+        correctedText: String? = nil,
+        correctionMode: CorrectionMode? = nil,
+        correctionModelID: String? = nil,
+        correctionModelName: String? = nil,
+        correctedAt: Date? = nil,
+        correctionLatencySeconds: Double? = nil
     ) {
         self.id = id
         self.title = title
@@ -93,6 +112,52 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
         self.fullText = fullText ?? WordAssembler.assembleText(from: words)
         self.notes = notes
         self.isPinned = isPinned
+        self.correctedText = correctedText
+        self.correctionMode = correctionMode
+        self.correctionModelID = correctionModelID
+        self.correctionModelName = correctionModelName
+        self.correctedAt = correctedAt
+        self.correctionLatencySeconds = correctionLatencySeconds
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, createdAt, updatedAt, duration, languageCode, sourceType
+        case audioFileName, words, segments, fullText, notes, isPinned
+        case correctedText, correctionMode, correctionModelID, correctionModelName
+        case correctedAt, correctionLatencySeconds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.title = try c.decode(String.self, forKey: .title)
+        self.createdAt = try c.decode(Date.self, forKey: .createdAt)
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? self.createdAt
+        self.duration = try c.decode(Double.self, forKey: .duration)
+        self.languageCode = try c.decode(String.self, forKey: .languageCode)
+        self.sourceType = try c.decode(TranscriptSourceType.self, forKey: .sourceType)
+        self.audioFileName = try c.decodeIfPresent(String.self, forKey: .audioFileName)
+        self.words = try c.decodeIfPresent([TimedWord].self, forKey: .words) ?? []
+        self.segments = try c.decodeIfPresent([TranscriptSegment].self, forKey: .segments) ?? []
+        self.fullText = try c.decode(String.self, forKey: .fullText)
+        self.notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        self.isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        self.correctedText = try c.decodeIfPresent(String.self, forKey: .correctedText)
+        self.correctionMode = try c.decodeIfPresent(CorrectionMode.self, forKey: .correctionMode)
+        self.correctionModelID = try c.decodeIfPresent(String.self, forKey: .correctionModelID)
+        self.correctionModelName = try c.decodeIfPresent(String.self, forKey: .correctionModelName)
+        self.correctedAt = try c.decodeIfPresent(Date.self, forKey: .correctedAt)
+        self.correctionLatencySeconds = try c.decodeIfPresent(Double.self, forKey: .correctionLatencySeconds)
+    }
+
+    public mutating func applyCorrection(_ result: CorrectionResult) {
+        self.correctedText = result.correctedText
+        self.correctionMode = result.mode
+        self.correctionModelID = result.modelID
+        self.correctionModelName = result.modelDisplayName
+        self.correctedAt = result.completedAt
+        self.correctionLatencySeconds = result.elapsedSeconds
+        self.updatedAt = Date()
     }
 }
 

@@ -12,8 +12,10 @@ public enum ModelDownloadState: Equatable {
 @Observable
 public final class ModelManager {
     public let modelsDirectory: URL
+    public let llmModelsDirectory: URL
     public private(set) var installedModelIDs: Set<String> = []
     public private(set) var installedCoreIDs: Set<String> = []
+    public private(set) var installedLLMModelIDs: Set<String> = []
     public private(set) var downloadStates: [String: ModelDownloadState] = [:]
     public private(set) var totalStorageBytes: Int64 = 0
 
@@ -33,6 +35,17 @@ public final class ModelManager {
         didSet { UserDefaults.standard.set(contextBiasNotes, forKey: "tinyscribe.contextNotes") }
     }
 
+    // Local LLM correction preferences
+    public var selectedLLMModelID: String {
+        didSet { UserDefaults.standard.set(selectedLLMModelID, forKey: "tinyscribe.selectedLLMModelID") }
+    }
+    public var autoCorrectionEnabled: Bool {
+        didSet { UserDefaults.standard.set(autoCorrectionEnabled, forKey: "tinyscribe.autoCorrectionEnabled") }
+    }
+    public var defaultCorrectionMode: CorrectionMode {
+        didSet { UserDefaults.standard.set(defaultCorrectionMode.rawValue, forKey: "tinyscribe.defaultCorrectionMode") }
+    }
+
     private var activeTasks: [String: Task<Void, Never>] = [:]
 
     public init(modelsDirectory: URL? = nil) {
@@ -42,7 +55,9 @@ public final class ModelManager {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             self.modelsDirectory = appSupport.appendingPathComponent("TinyScribe/Models", isDirectory: true)
         }
+        self.llmModelsDirectory = self.modelsDirectory.appendingPathComponent("LLM", isDirectory: true)
         try? FileManager.default.createDirectory(at: self.modelsDirectory, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: self.llmModelsDirectory, withIntermediateDirectories: true)
 
         self.selectedLanguageCode = UserDefaults.standard.string(forKey: "tinyscribe.selectedLanguage") ?? "zh"
         if UserDefaults.standard.object(forKey: "tinyscribe.autoParagraph") == nil {
@@ -55,6 +70,20 @@ public final class ModelManager {
         self.contextBiasTitle = UserDefaults.standard.string(forKey: "tinyscribe.contextTitle") ?? ""
         self.contextBiasNotes = UserDefaults.standard.string(forKey: "tinyscribe.contextNotes") ?? ""
 
+        self.selectedLLMModelID = UserDefaults.standard.string(forKey: "tinyscribe.selectedLLMModelID")
+            ?? LLMModelCatalog.defaultRecommended.id
+        if UserDefaults.standard.object(forKey: "tinyscribe.autoCorrectionEnabled") == nil {
+            self.autoCorrectionEnabled = true
+        } else {
+            self.autoCorrectionEnabled = UserDefaults.standard.bool(forKey: "tinyscribe.autoCorrectionEnabled")
+        }
+        if let rawMode = UserDefaults.standard.string(forKey: "tinyscribe.defaultCorrectionMode"),
+           let parsedMode = CorrectionMode(rawValue: rawMode) {
+            self.defaultCorrectionMode = parsedMode
+        } else {
+            self.defaultCorrectionMode = .lightFix
+        }
+
         refreshInstalledState()
     }
 
@@ -66,6 +95,10 @@ public final class ModelManager {
         modelsDirectory.appendingPathComponent(fileName)
     }
 
+    public func llmModelURL(for spec: LLMModelSpec) -> URL {
+        llmModelsDirectory.appendingPathComponent(spec.fileName)
+    }
+
     public var vadURL: URL { localURL(for: ModelCatalog.sileroVAD.localFileName) }
     public var paraURL: URL { localURL(for: ModelCatalog.tinyPar.localFileName) }
     public var lidURL: URL { localURL(for: ModelCatalog.tinyLID.localFileName) }
@@ -73,6 +106,21 @@ public final class ModelManager {
     public var hasVAD: Bool { installedCoreIDs.contains(ModelCatalog.sileroVAD.id) }
     public var hasPara: Bool { installedCoreIDs.contains(ModelCatalog.tinyPar.id) }
     public var hasLID: Bool { installedCoreIDs.contains(ModelCatalog.tinyLID.id) }
+
+    public var hasAnyLLMInstalled: Bool { !installedLLMModelIDs.isEmpty }
+
+    public var activeLLMModel: LLMModelSpec? {
+        if let selected = LLMModelCatalog.model(id: selectedLLMModelID),
+           installedLLMModelIDs.contains(selected.id) {
+            return selected
+        }
+        return LLMModelCatalog.allModels.first { installedLLMModelIDs.contains($0.id) }
+    }
+
+    public var activeLLMModelURL: URL? {
+        guard let active = activeLLMModel else { return nil }
+        return llmModelURL(for: active)
+    }
 
     public var installedLanguages: [String] {
         var langs: [String] = []
@@ -112,18 +160,34 @@ public final class ModelManager {
                 coreSet.insert(asset.id)
             }
         }
+        var llmSet: Set<String> = []
+        for spec in LLMModelCatalog.allModels {
+            let path = llmModelURL(for: spec).path
+            if FileManager.default.fileExists(atPath: path) {
+                llmSet.insert(spec.id)
+            }
+        }
         installedModelIDs = modelSet
         installedCoreIDs = coreSet
+        installedLLMModelIDs = llmSet
 
         if !installedLanguages.isEmpty && !installedLanguages.contains(selectedLanguageCode) {
             selectedLanguageCode = installedLanguages.first!
         }
+        if !installedLLMModelIDs.contains(selectedLLMModelID),
+           let firstInstalled = LLMModelCatalog.allModels.first(where: { installedLLMModelIDs.contains($0.id) }) {
+            selectedLLMModelID = firstInstalled.id
+        }
 
         var total: Int64 = 0
-        if let files = try? FileManager.default.contentsOfDirectory(at: modelsDirectory, includingPropertiesForKeys: [.fileSizeKey]) {
-            for file in files {
-                if let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                    total += Int64(size)
+        for dir in [modelsDirectory, llmModelsDirectory] {
+            if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) {
+                for file in files {
+                    if let vals = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                       vals.isRegularFile == true,
+                       let size = vals.fileSize {
+                        total += Int64(size)
+                    }
                 }
             }
         }
@@ -135,7 +199,6 @@ public final class ModelManager {
         let task = Task {
             defer { activeTasks[spec.id] = nil }
             do {
-                // Ensure required Silero VAD (and optional TinyPar) are installed first
                 if !hasVAD {
                     try await fetchAndInstall(
                         id: ModelCatalog.sileroVAD.id,
@@ -198,6 +261,44 @@ public final class ModelManager {
         activeTasks[asset.id] = task
     }
 
+    public func downloadLLMModel(_ spec: LLMModelSpec) {
+        guard activeTasks[spec.id] == nil else { return }
+        let task = Task {
+            defer { activeTasks[spec.id] = nil }
+            let destinationURL = llmModelURL(for: spec)
+            let stagingURL = llmModelsDirectory.appendingPathComponent(".dl-\(UUID().uuidString).gguf")
+            defer { try? FileManager.default.removeItem(at: stagingURL) }
+
+            do {
+                downloadStates[spec.id] = .downloading(0.0)
+                let downloader = ProgressDownloader(
+                    destinationStagingURL: stagingURL,
+                    timeoutSeconds: 3600
+                ) { fraction in
+                    Task { @MainActor [weak self] in
+                        self?.downloadStates[spec.id] = .downloading(min(0.99, fraction))
+                    }
+                }
+                let stagedFile = try await downloader.download(from: spec.downloadURL)
+                try Task.checkCancellation()
+
+                if FileManager.default.fileExists(atPath: destinationURL.path) {
+                    try FileManager.default.removeItem(at: destinationURL)
+                }
+                try FileManager.default.moveItem(at: stagedFile, to: destinationURL)
+
+                downloadStates[spec.id] = .idle
+                selectedLLMModelID = spec.id
+                refreshInstalledState()
+            } catch is CancellationError {
+                downloadStates[spec.id] = .idle
+            } catch {
+                downloadStates[spec.id] = .failed(error.localizedDescription)
+            }
+        }
+        activeTasks[spec.id] = task
+    }
+
     public func cancelDownload(id: String) {
         activeTasks[id]?.cancel()
         activeTasks[id] = nil
@@ -216,6 +317,12 @@ public final class ModelManager {
         refreshInstalledState()
     }
 
+    public func deleteLLMModel(_ spec: LLMModelSpec) {
+        cancelDownload(id: spec.id)
+        try? FileManager.default.removeItem(at: llmModelURL(for: spec))
+        refreshInstalledState()
+    }
+
     private func fetchAndInstall(
         id: String,
         remoteURL: URL,
@@ -227,7 +334,10 @@ public final class ModelManager {
         let tempGzURL = modelsDirectory.appendingPathComponent(".dl-\(UUID().uuidString).gz")
         defer { try? FileManager.default.removeItem(at: tempGzURL) }
 
-        let downloader = ProgressDownloader { fraction in
+        let downloader = ProgressDownloader(
+            destinationStagingURL: tempGzURL,
+            timeoutSeconds: 600
+        ) { fraction in
             Task { @MainActor [weak self] in
                 let scaled = progressScale.0 + (progressScale.1 - progressScale.0) * fraction
                 self?.downloadStates[reportProgressKey] = .downloading(min(0.99, scaled))
@@ -236,24 +346,28 @@ public final class ModelManager {
 
         let downloadedURL = try await downloader.download(from: remoteURL)
         try Task.checkCancellation()
-        if FileManager.default.fileExists(atPath: tempGzURL.path) {
-            try FileManager.default.removeItem(at: tempGzURL)
-        }
-        try FileManager.default.moveItem(at: downloadedURL, to: tempGzURL)
 
         downloadStates[reportProgressKey] = .decompressing
         try await Task.detached(priority: .userInitiated) {
-            try GzipDecompressor.decompressFile(at: tempGzURL, to: destinationURL)
+            try GzipDecompressor.decompressFile(at: downloadedURL, to: destinationURL)
         }.value
     }
 }
 
 private final class ProgressDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let destinationStagingURL: URL
+    private let timeoutSeconds: TimeInterval
     private let onProgress: @Sendable (Double) -> Void
     private var continuation: CheckedContinuation<URL, Error>?
     private var session: URLSession?
 
-    init(onProgress: @escaping @Sendable (Double) -> Void) {
+    init(
+        destinationStagingURL: URL,
+        timeoutSeconds: TimeInterval = 600,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) {
+        self.destinationStagingURL = destinationStagingURL
+        self.timeoutSeconds = timeoutSeconds
         self.onProgress = onProgress
         super.init()
     }
@@ -265,7 +379,7 @@ private final class ProgressDownloader: NSObject, URLSessionDownloadDelegate, @u
                 let config = URLSessionConfiguration.default
                 config.waitsForConnectivity = true
                 config.timeoutIntervalForRequest = 60
-                config.timeoutIntervalForResource = 600
+                config.timeoutIntervalForResource = timeoutSeconds
                 let s = URLSession(configuration: config, delegate: self, delegateQueue: nil)
                 self.session = s
                 s.downloadTask(with: url).resume()
@@ -292,10 +406,12 @@ private final class ProgressDownloader: NSObject, URLSessionDownloadDelegate, @u
             session.finishTasksAndInvalidate()
             return
         }
-        let safeCopy = FileManager.default.temporaryDirectory.appendingPathComponent("tinyasr-\(UUID().uuidString).gz")
         do {
-            try FileManager.default.copyItem(at: location, to: safeCopy)
-            continuation?.resume(returning: safeCopy)
+            if FileManager.default.fileExists(atPath: destinationStagingURL.path) {
+                try FileManager.default.removeItem(at: destinationStagingURL)
+            }
+            try FileManager.default.moveItem(at: location, to: destinationStagingURL)
+            continuation?.resume(returning: destinationStagingURL)
         } catch {
             continuation?.resume(throwing: error)
         }

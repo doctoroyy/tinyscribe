@@ -2,28 +2,37 @@ import SwiftUI
 
 struct LibraryView: View {
     let transcriptStore: TranscriptStore
-    @State private var searchQuery = ""
+    let modelManager: ModelManager
+    let correctionService: TranscriptCorrectionService
+    let openModelsTab: () -> Void
+    @State private var searchText = ""
 
-    private var filteredRecords: [TranscriptRecord] {
-        transcriptStore.filtered(query: searchQuery)
+    private var items: [TranscriptRecord] {
+        transcriptStore.filtered(query: searchText)
     }
 
     var body: some View {
         NavigationStack {
             Group {
-                if filteredRecords.isEmpty {
-                    ContentUnavailableView(
-                        searchQuery.isEmpty ? "暂无转录记录" : "未找到匹配结果",
-                        systemImage: searchQuery.isEmpty ? "waveform" : "magnifyingglass",
-                        description: Text(searchQuery.isEmpty ? "在「实时录制」或「文件导入」完成转录后会自动保存在这里。" : "请尝试其他关键词。")
-                    )
+                if items.isEmpty {
+                    ContentUnavailableView {
+                        Label(searchText.isEmpty ? "暂无转录记录" : "未找到匹配记录", systemImage: "text.bubble")
+                    } description: {
+                        Text(searchText.isEmpty ? "录音或导入音视频后，转录内容会自动保存在这里。" : "尝试更换搜索关键词。")
+                    }
                 } else {
                     List {
-                        ForEach(filteredRecords) { record in
+                        ForEach(items) { record in
                             NavigationLink {
-                                TranscriptDetailView(record: record, transcriptStore: transcriptStore)
+                                TranscriptDetailView(
+                                    record: record,
+                                    transcriptStore: transcriptStore,
+                                    modelManager: modelManager,
+                                    correctionService: correctionService,
+                                    openModelsTab: openModelsTab
+                                )
                             } label: {
-                                TranscriptRow(record: record)
+                                TranscriptRowView(record: record)
                             }
                             .swipeActions(edge: .leading) {
                                 Button {
@@ -33,7 +42,7 @@ struct LibraryView: View {
                                 }
                                 .tint(.orange)
                             }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {
                                     transcriptStore.delete(record)
                                 } label: {
@@ -46,60 +55,52 @@ struct LibraryView: View {
                 }
             }
             .navigationTitle("转录记录")
-            .searchable(text: $searchQuery, prompt: "搜索标题或转录正文")
+            .searchable(text: $searchText, prompt: "搜索标题、转写正文或 AI 修正内容")
         }
     }
 }
 
-private struct TranscriptRow: View {
+private struct TranscriptRowView: View {
     let record: TranscriptRecord
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            HStack(spacing: 6) {
                 if record.isPinned {
                     Image(systemName: "pin.fill")
-                        .font(.caption)
+                        .font(.caption2)
                         .foregroundStyle(.orange)
                 }
                 Text(record.title)
                     .font(.headline)
                     .lineLimit(1)
                 Spacer()
-                Text(TranscriptExporter.formatClock(record.duration))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                if record.hasCorrection {
+                    Label("AI 修正", systemImage: "sparkles")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.indigo.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.indigo)
+                }
             }
 
-            if !record.fullText.isEmpty {
-                Text(record.fullText)
+            let preview = record.correctedText ?? record.fullText
+            if !preview.isEmpty {
+                Text(preview)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
 
-            HStack(spacing: 8) {
-                Label(
-                    record.sourceType == .microphone ? "麦克风" : "导入文件",
-                    systemImage: record.sourceType == .microphone ? "mic" : "doc.text"
-                )
-                .font(.caption2)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(.quaternary, in: Capsule())
-
-                Text(ModelCatalog.languageLabel(for: record.languageCode))
-                    .font(.caption2)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.accentColor.opacity(0.12), in: Capsule())
-
+            HStack(spacing: 10) {
+                Label(TranscriptExporter.formatClock(record.duration), systemImage: "clock")
+                Label(ModelCatalog.languageLabel(for: record.languageCode), systemImage: "globe")
                 Spacer()
-
                 Text(record.createdAt, style: .date)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
             }
+            .font(.caption)
+            .foregroundStyle(.tertiary)
         }
         .padding(.vertical, 4)
     }

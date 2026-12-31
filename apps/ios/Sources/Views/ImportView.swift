@@ -5,6 +5,7 @@ struct ImportView: View {
     let engine: TinyASREngine
     @Bindable var modelManager: ModelManager
     let transcriptStore: TranscriptStore
+    let correctionService: TranscriptCorrectionService
     let openModelsTab: () -> Void
 
     @State private var showPicker = false
@@ -41,9 +42,9 @@ struct ImportView: View {
                         .frame(maxWidth: .infinity)
                         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
                     } else {
-                        // Language options card
+                        // Language & AI correction options card
                         VStack(alignment: .leading, spacing: 14) {
-                            Text("识别语言")
+                            Text("识别与修正设置")
                                 .font(.headline)
 
                             if modelManager.hasLID && modelManager.installedLanguages.count > 1 {
@@ -52,13 +53,38 @@ struct ImportView: View {
                             }
 
                             if !useAutoDetect {
-                                Picker("语言", selection: $modelManager.selectedLanguageCode) {
-                                    ForEach(modelManager.installedLanguages, id: \.self) { code in
+                                Picker("识别语言", selection: $modelManager.selectedLanguageCode) {
+                                    ForEach(modelManager.installedLanguages, id: .self) { code in
                                         Text("\(ModelCatalog.languageLabel(for: code)) (\(code))").tag(code)
                                     }
                                 }
                                 .pickerStyle(.menu)
                                 .disabled(isProcessing)
+                            }
+
+                            Divider()
+
+                            if let llm = modelManager.activeLLMModel {
+                                Toggle("转录后自动 AI 修正（\(llm.shortName)）", isOn: $modelManager.autoCorrectionEnabled)
+                                    .disabled(isProcessing)
+                                if modelManager.autoCorrectionEnabled {
+                                    Picker("修正模式", selection: $modelManager.defaultCorrectionMode) {
+                                        ForEach(CorrectionMode.allCases) { mode in
+                                            Text(mode.titleZH).tag(mode)
+                                        }
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .disabled(isProcessing)
+                                }
+                            } else {
+                                HStack {
+                                    Label("下载本地大模型可自动修正错别字", systemImage: "sparkles")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("去下载") { openModelsTab() }
+                                        .font(.caption.weight(.semibold))
+                                }
                             }
                         }
                         .padding()
@@ -72,7 +98,7 @@ struct ImportView: View {
                                     .progressViewStyle(.linear)
                                 Text(statusText)
                                     .font(.subheadline.weight(.medium))
-                                if decodedPosition > 0 {
+                                if decodedPosition > 0 && !correctionService.isCorrecting {
                                     Text("已转录至 \(TranscriptExporter.formatClock(decodedPosition))")
                                         .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
@@ -136,7 +162,13 @@ struct ImportView: View {
                 Text(errorMessage ?? "")
             }
             .navigationDestination(item: $completedRecord) { record in
-                TranscriptDetailView(record: record, transcriptStore: transcriptStore)
+                TranscriptDetailView(
+                    record: record,
+                    transcriptStore: transcriptStore,
+                    modelManager: modelManager,
+                    correctionService: correctionService,
+                    openModelsTab: openModelsTab
+                )
             }
         }
     }
@@ -156,7 +188,6 @@ struct ImportView: View {
         }
 
         do {
-            // Copy local playable file into Recordings/ so user can tap timestamps to replay
             let ext = sourceURL.pathExtension.isEmpty ? "m4a" : sourceURL.pathExtension
             let (savedName, savedURL) = transcriptStore.newRecordingURL(extension: ext)
             try? FileManager.default.copyItem(at: sourceURL, to: savedURL)
@@ -188,6 +219,9 @@ struct ImportView: View {
                 paraURL: paraURL
             )
 
+            let willAutoCorrect = modelManager.autoCorrectionEnabled && modelManager.activeLLMModel != nil
+            let asrWeight = willAutoCorrect ? 0.65 : 0.85
+
             statusText = "正在端侧离线转录…"
             let words = try await engine.transcribeFile(
                 pcm16k: decoded.samples16k,
@@ -196,13 +230,13 @@ struct ImportView: View {
                 context: modelManager.currentContextBias
             ) { fraction, pos in
                 Task { @MainActor in
-                    self.progress = 0.15 + 0.85 * fraction
+                    self.progress = 0.15 + asrWeight * fraction
                     self.decodedPosition = pos
                 }
             }
 
             let baseTitle = sourceURL.deletingPathExtension().lastPathComponent
-            let record = TranscriptRecord(
+            var record = TranscriptRecord(
                 title: baseTitle.isEmpty ? "导入录音" : baseTitle,
                 duration: decoded.durationSeconds,
                 languageCode: targetLang,
@@ -211,6 +245,25 @@ struct ImportView: View {
                 words: words
             )
             transcriptStore.save(record)
+
+            if willAutoCorrect,
+               !record.fullText.isEmpty,
+               let llm = modelManager.activeLLMModel,
+               let llmURL = modelManager.activeLLMModelURL {
+                let mode = modelManager.defaultCorrectionMode
+                let result = try await correctionService.correct(
+                    text: record.fullText,
+                    mode: mode,
+                    model: llm,
+                    modelURL: llmURL
+                ) { frac, msg in
+                    self.progress = 0.80 + 0.20 * frac
+                    self.statusText = msg
+                }
+                record.applyCorrection(result)
+                transcriptStore.save(record)
+            }
+
             completedRecord = record
         } catch is CancellationError {
             return

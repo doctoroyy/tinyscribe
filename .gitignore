@@ -1,5 +1,6 @@
 TinyScribe.xcodeproj/
 /core/TinyASR.xcframework/
+/core/llama.xcframework/
 /core/.tinyasr-headers/
 /core/tinyasr/target/
 .build/
