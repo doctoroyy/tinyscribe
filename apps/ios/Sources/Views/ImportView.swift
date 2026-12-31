@@ -1,383 +1,117 @@
 import SwiftUI
+import Observation
 import UniformTypeIdentifiers
 
-struct ImportView: View {
+/// App 级导入会话：导入队列与进度独立于导入 Sheet 的生命周期，
+/// 因此导入过程中关闭 Sheet，转录仍在后台继续，首页底部状态条可以显示进度并重新打开。
+@MainActor
+@Observable
+final class ImportSessionController {
     let engine: TinyASREngine
-    @Bindable var modelManager: ModelManager
+    let modelManager: ModelManager
     let transcriptStore: TranscriptStore
     let correctionService: TranscriptCorrectionService
     let vocabularyStore: CustomVocabularyStore
     let promptStore: CustomPromptStore
-    @Bindable var entitlementManager: EntitlementManager
+    let entitlementManager: EntitlementManager
     let actionBus: AppActionBus
-    let openModelsTab: () -> Void
 
-    @State private var showPicker = false
-    @State private var useAutoDetect = false
-    @State private var isProcessing = false
-    @State private var statusText = ""
-    @State private var progress: Double = 0
-    @State private var batchIndex = 0
-    @State private var batchTotal = 0
-    @State private var decodedPosition: Double = 0
-    @State private var detectedLanguageInfo: String?
-    @State private var errorMessage: String?
-    @State private var completedRecords: [TranscriptRecord] = []
-    @State private var importQueue = ImportQueue()
-    @State private var destinationFolderID: UUID?
-    @State private var destinationTags = ""
-    @State private var autoDiarize = false
-    @State private var showPaywall = false
-    @State private var paywallFeature: ProFeature?
+    private(set) var isProcessing = false
+    private(set) var statusText = ""
+    private(set) var progress: Double = 0
+    private(set) var batchIndex = 0
+    private(set) var batchTotal = 0
+    private(set) var decodedPosition: Double = 0
+    private(set) var detectedLanguageInfo: String?
+    var errorMessage: String?
+    /// 付费墙请求（批量导入非 Pro）。
+    var paywallFeature: ProFeature?
 
-    private let supportedTypes: [UTType] = [.audio, .movie, .mpeg4Audio, .mp3, .wav, .mpeg4Movie, .quickTimeMovie]
+    /// 当前这一轮导入（含进行中追加的文件）已完成的记录。
+    private(set) var completedRecords: [TranscriptRecord] = []
+    /// 一轮导入结束时递增，供主屏决定跳转。
+    private(set) var finishSerial = 0
+    private(set) var lastFinishCancelled = false
+    /// 导入 Sheet 当前是否展示。
+    var isSheetPresented = false
 
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    headerSection
+    @ObservationIgnored private let importQueue = ImportQueue()
+    @ObservationIgnored private var correctionTasks: [UUID: Task<Void, Never>] = [:]
 
-                    if modelManager.installedLanguages.isEmpty {
-                        emptyModelCard
-                    } else {
-                        uploadHeroCard
-                        optionsCard
-                        if !completedRecords.isEmpty {
-                            completedListCard
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 104)
-            }
-            .background(TSTheme.canvas.ignoresSafeArea())
-            .toolbar(.hidden, for: .navigationBar)
-            .fileImporter(
-                isPresented: $showPicker,
-                allowedContentTypes: supportedTypes,
-                allowsMultipleSelection: true
-            ) { result in
-                handlePickedFiles(result)
-            }
-            .sheet(isPresented: $showPaywall) {
-                PaywallView(
-                    entitlementManager: entitlementManager,
-                    highlightFeature: paywallFeature
-                )
-            }
-            .alert("导入失败", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
-                Button("确定", role: .cancel) {}
-            } message: {
-                Text(errorMessage ?? "")
-            }
-            .onAppear {
-                consumeIncomingSharedFilesIfNeeded()
-            }
-            .onChange(of: actionBus.pendingImportURLs) { _, _ in
-                consumeIncomingSharedFilesIfNeeded()
-            }
-        }
+    // 导入选项：记住上次选择。
+    var useAutoDetect: Bool = UserDefaults.standard.bool(forKey: "tinyscribe.import.autoDetect") {
+        didSet { UserDefaults.standard.set(useAutoDetect, forKey: "tinyscribe.import.autoDetect") }
+    }
+    var destinationFolderID: UUID? = (UserDefaults.standard.string(forKey: "tinyscribe.import.folder")).flatMap(UUID.init(uuidString:)) {
+        didSet { UserDefaults.standard.set(destinationFolderID?.uuidString, forKey: "tinyscribe.import.folder") }
+    }
+    var destinationTags: String = UserDefaults.standard.string(forKey: "tinyscribe.import.tags") ?? "" {
+        didSet { UserDefaults.standard.set(destinationTags, forKey: "tinyscribe.import.tags") }
+    }
+    var autoDiarize: Bool = UserDefaults.standard.bool(forKey: "tinyscribe.import.diarize") {
+        didSet { UserDefaults.standard.set(autoDiarize, forKey: "tinyscribe.import.diarize") }
     }
 
-    // MARK: - Header
-
-    private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Text("文件导入")
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                    .foregroundStyle(TSTheme.inkPrimary)
-                TSBadge(text: "离线转写", systemImage: "bolt.shield.fill", tint: TSTheme.aiIndigo)
-            }
-            Text("支持从语音备忘录、文件 App 或微信分享直接导入")
-                .font(.caption)
-                .foregroundStyle(TSTheme.inkSecondary)
-        }
-        .padding(.top, 4)
+    init(
+        engine: TinyASREngine,
+        modelManager: ModelManager,
+        transcriptStore: TranscriptStore,
+        correctionService: TranscriptCorrectionService,
+        vocabularyStore: CustomVocabularyStore,
+        promptStore: CustomPromptStore,
+        entitlementManager: EntitlementManager,
+        actionBus: AppActionBus
+    ) {
+        self.engine = engine
+        self.modelManager = modelManager
+        self.transcriptStore = transcriptStore
+        self.correctionService = correctionService
+        self.vocabularyStore = vocabularyStore
+        self.promptStore = promptStore
+        self.entitlementManager = entitlementManager
+        self.actionBus = actionBus
     }
 
-    // MARK: - Upload Hero Card
-
-    private var uploadHeroCard: some View {
-        VStack(spacing: 16) {
-            if isProcessing {
-                VStack(spacing: 12) {
-                    HStack {
-                        TSBadge(
-                            text: batchTotal > 1 ? "队列 \(batchIndex) / \(batchTotal)" : "端侧转录中",
-                            systemImage: "waveform",
-                            tint: TSTheme.aiIndigo
-                        )
-                        Spacer()
-                        Text("\(Int((progress * 100).rounded()))%")
-                            .font(.subheadline.weight(.bold).monospacedDigit())
-                            .foregroundStyle(TSTheme.aiIndigo)
-                    }
-
-                    ProgressView(value: progress)
-                        .tint(TSTheme.aiIndigo)
-
-                    HStack {
-                        Text(statusText)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(TSTheme.inkSecondary)
-                            .lineLimit(1)
-                        Spacer()
-                        if decodedPosition > 0 {
-                            Text(TranscriptExporter.formatClock(decodedPosition))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(TSTheme.inkTertiary)
-                        }
-                    }
-
-                    if let langInfo = detectedLanguageInfo {
-                        HStack {
-                            TSBadge(text: langInfo, systemImage: "globe", tint: TSTheme.privacyGreen)
-                            Spacer()
-                        }
-                    }
-
-                    Button(role: .destructive) {
-                        importQueue.cancel()
-                    } label: {
-                        Text("取消导入")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(TSTheme.recordRed.opacity(0.12), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .tsCardStyle(cornerRadius: TSTheme.radiusLarge, padding: 18, accentBorder: TSTheme.aiIndigo.opacity(0.35))
-            } else {
-                Button {
-                    TSHaptics.impact(.light)
-                    showPicker = true
-                } label: {
-                    VStack(spacing: 14) {
-                        ZStack {
-                            Circle()
-                                .fill(TSTheme.aiIndigo.opacity(0.12))
-                                .frame(width: 64, height: 64)
-                            Image(systemName: "arrow.up.doc.fill")
-                                .font(.system(size: 26, weight: .semibold))
-                                .foregroundStyle(TSTheme.aiIndigo)
-                        }
-
-                        VStack(spacing: 5) {
-                            Text(entitlementManager.isPro ? "点击选择单个或多个音视频" : "点击选择本地音视频文件")
-                                .font(.headline)
-                                .foregroundStyle(TSTheme.inkPrimary)
-                            Text("支持 M4A · MP3 · WAV · MP4 · MOV")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(TSTheme.inkSecondary)
-                        }
-
-                        HStack(spacing: 6) {
-                            Image(systemName: "folder.badge.plus")
-                            Text(entitlementManager.isPro ? "批量导入已解锁" : "Pro 支持多文件批量队列")
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .background(TSTheme.aiGradient, in: Capsule())
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 26)
-                    .padding(.horizontal, 16)
-                    .background(TSTheme.cardSurfaceGradient, in: RoundedRectangle(cornerRadius: TSTheme.radiusLarge, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: TSTheme.radiusLarge, style: .continuous)
-                            .strokeBorder(
-                                TSTheme.aiIndigo.opacity(0.45),
-                                style: StrokeStyle(lineWidth: 1.4, dash: [7, 5])
-                            )
-                    )
-                }
-                .buttonStyle(.plain)
-            }
+    var progressLabel: String {
+        if batchTotal > 1 {
+            return "导入中 \(min(batchIndex, batchTotal))/\(batchTotal)"
         }
+        return "导入中 \(Int((progress * 100).rounded()))%"
     }
 
-    // MARK: - Options Card
-
-    private var optionsCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("转录与归档选项")
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(TSTheme.inkPrimary)
-
-            HStack {
-                Label("目标语言", systemImage: "globe")
-                    .font(.subheadline)
-                    .foregroundStyle(TSTheme.inkPrimary)
-                Spacer()
-                Picker("目标语言", selection: $modelManager.selectedLanguageCode) {
-                    ForEach(modelManager.installedLanguages, id: \.self) { code in
-                        Text(ModelCatalog.languageLabel(for: code)).tag(code)
-                    }
-                }
-                .labelsHidden()
-                .disabled(useAutoDetect || isProcessing)
-            }
-
-            if modelManager.hasLID {
-                Toggle("自动检测语种 (TinyLID)", isOn: $useAutoDetect)
-                    .font(.subheadline)
-                    .tint(TSTheme.aiIndigo)
-                    .disabled(isProcessing)
-            }
-
-            if modelManager.activeLLMModel != nil {
-                Toggle("导入后自动本地 AI 修正", isOn: $modelManager.autoCorrectionEnabled)
-                    .font(.subheadline)
-                    .tint(TSTheme.aiIndigo)
-                    .disabled(isProcessing)
-            }
-
-            Divider()
-
-            HStack {
-                Label("保存到文件夹", systemImage: "folder")
-                    .font(.subheadline)
-                    .foregroundStyle(TSTheme.inkPrimary)
-                Spacer()
-                Picker("保存到文件夹", selection: $destinationFolderID) {
-                    Text("未归档").tag(UUID?.none)
-                    ForEach(transcriptStore.folders) { folder in
-                        Text(folder.name).tag(Optional(folder.id))
-                    }
-                }
-                .labelsHidden()
-            }
-
-            HStack {
-                Label("预设标签", systemImage: "tag")
-                    .font(.subheadline)
-                    .foregroundStyle(TSTheme.inkPrimary)
-                Spacer()
-                TextField("用逗号分隔，如：会议, 产品", text: $destinationTags)
-                    .font(.subheadline)
-                    .multilineTextAlignment(.trailing)
-            }
-
-            Toggle("导入后离线区分说话人", isOn: $autoDiarize)
-                .font(.subheadline)
-                .tint(TSTheme.warmAmber)
-
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "info.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(TSTheme.aiIndigo)
-                    .padding(.top, 2)
-                Text("在「语音备忘录」「文件」或微信中点击分享 → 打开方式 → 选择「声记」即可直接送入转录队列。")
-                    .font(.caption)
-                    .foregroundStyle(TSTheme.inkSecondary)
-                    .lineSpacing(3)
-            }
-            .padding(10)
-            .background(TSTheme.surfaceSecondary, in: RoundedRectangle(cornerRadius: 12))
+    var optionsSummary: String {
+        var parts: [String] = []
+        if useAutoDetect && modelManager.hasLID {
+            parts.append("自动检测语种")
+        } else {
+            parts.append(ModelCatalog.languageLabel(for: modelManager.selectedLanguageCode))
         }
-        .tsCardStyle(cornerRadius: TSTheme.radiusMedium, padding: 16)
+        if modelManager.activeLLMModel != nil {
+            parts.append(modelManager.autoCorrectionEnabled ? "自动修正开" : "自动修正关")
+        }
+        if let folder = transcriptStore.folder(id: destinationFolderID) {
+            parts.append(folder.name)
+        }
+        let tags = TranscriptOrganization.parseTags(destinationTags)
+        if !tags.isEmpty {
+            parts.append(tags.map { "#\($0)" }.joined(separator: " "))
+        }
+        if autoDiarize { parts.append("区分说话人") }
+        return parts.joined(separator: " · ")
     }
 
-    // MARK: - Completed Records Card
-
-    private var completedListCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("本次已完成", systemImage: "checkmark.circle.fill")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(TSTheme.privacyGreen)
-                Spacer()
-                Text("\(completedRecords.count) 条")
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(TSTheme.inkSecondary)
-            }
-
-            VStack(spacing: 8) {
-                ForEach(completedRecords) { record in
-                    NavigationLink {
-                        TranscriptDetailView(
-                            record: transcriptStore.records.first(where: { $0.id == record.id }) ?? record,
-                            transcriptStore: transcriptStore,
-                            modelManager: modelManager,
-                            correctionService: correctionService,
-                            vocabularyStore: vocabularyStore,
-                            promptStore: promptStore,
-                            entitlementManager: entitlementManager,
-                            openModelsTab: openModelsTab
-                        )
-                    } label: {
-                        HStack(spacing: 12) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(TSTheme.privacyGreen.opacity(0.12))
-                                    .frame(width: 36, height: 36)
-                                Image(systemName: "doc.text.fill")
-                                    .font(.subheadline)
-                                    .foregroundStyle(TSTheme.privacyGreen)
-                            }
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(record.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(TSTheme.inkPrimary)
-                                    .lineLimit(1)
-                                Text("\(TranscriptExporter.formatClock(record.duration)) · \(ModelCatalog.languageLabel(for: record.languageCode))")
-                                    .font(.caption)
-                                    .foregroundStyle(TSTheme.inkSecondary)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(TSTheme.inkTertiary)
-                        }
-                        .padding(10)
-                        .background(TSTheme.surfaceSecondary.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .tsCardStyle(cornerRadius: TSTheme.radiusMedium, padding: 16)
+    func cancel() {
+        importQueue.cancel()
     }
 
-    private var emptyModelCard: some View {
-        VStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(TSTheme.aiIndigo.opacity(0.12))
-                    .frame(width: 60, height: 60)
-                Image(systemName: "arrow.down.circle.fill")
-                    .font(.title)
-                    .foregroundStyle(TSTheme.aiIndigo)
-            }
-            Text("尚未安装离线语音模型")
-                .font(.headline)
-                .foregroundStyle(TSTheme.inkPrimary)
-            Text("请先下载至少一个语音语言包，即可离线导入本地音视频或苹果语音备忘录。")
-                .font(.subheadline)
-                .foregroundStyle(TSTheme.inkSecondary)
-                .multilineTextAlignment(.center)
-            Button("前往下载模型") { openModelsTab() }
-                .buttonStyle(TSGradientButtonStyle())
-        }
-        .frame(maxWidth: .infinity)
-        .tsCardStyle(cornerRadius: TSTheme.radiusLarge, padding: 24)
-    }
+    // MARK: - Entry points
 
-    // MARK: - Import Pipeline (Preserved)
-
-    private func handlePickedFiles(_ result: Result<[URL], Error>) {
+    func handlePickedFiles(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
             guard !urls.isEmpty else { return }
             if urls.count > 1 && !entitlementManager.hasAccess(to: .batchImport) {
                 paywallFeature = .batchImport
-                showPaywall = true
                 return
             }
             startBatch(urls: urls, needsSecurityScope: true)
@@ -386,7 +120,9 @@ struct ImportView: View {
         }
     }
 
-    private func consumeIncomingSharedFilesIfNeeded() {
+    /// Open-In / 分享进来的文件。
+    func consumeIncomingSharedFilesIfNeeded() {
+        guard !actionBus.pendingImportURLs.isEmpty else { return }
         let urls = actionBus.drainIncomingFiles()
         guard !urls.isEmpty else { return }
         if modelManager.installedLanguages.isEmpty {
@@ -406,42 +142,49 @@ struct ImportView: View {
             urls,
             needsSecurityScope: needsSecurityScope,
             destination: destination,
-            onStart: {
-                isProcessing = true
-                completedRecords = []
-                batchIndex = 0
-                progress = 0
-                errorMessage = nil
-                detectedLanguageInfo = nil
+            onStart: { [weak self] in
+                guard let self else { return }
+                self.isProcessing = true
+                self.completedRecords = []
+                self.batchIndex = 0
+                self.progress = 0
+                self.errorMessage = nil
+                self.detectedLanguageInfo = nil
             },
-            process: { item, idx in
-                batchTotal = importQueue.total
-                batchIndex = idx + 1
-                let fileBaseProgress = Double(idx) / Double(max(1, batchTotal))
-                let fileSpan = 1.0 / Double(max(1, batchTotal))
-                if let record = await processSingleFile(
+            process: { [weak self] item, idx in
+                guard let self else { return }
+                self.batchTotal = self.importQueue.total
+                self.batchIndex = idx + 1
+                let fileBaseProgress = Double(idx) / Double(max(1, self.batchTotal))
+                let fileSpan = 1.0 / Double(max(1, self.batchTotal))
+                if let record = await self.processSingleFile(
                     sourceURL: item.url,
                     needsSecurityScope: item.needsSecurityScope,
                     progressBase: fileBaseProgress,
                     progressSpan: fileSpan,
                     destination: item.destination
                 ) {
-                    completedRecords.append(record)
+                    self.completedRecords.append(record)
                 }
             },
-            onFinish: { cancelled in
-                isProcessing = false
+            onFinish: { [weak self] cancelled in
+                guard let self else { return }
+                self.isProcessing = false
                 if cancelled {
-                    statusText = "已取消导入"
+                    self.statusText = "已取消导入"
                 } else {
-                    progress = 1.0
-                    statusText = "全部导入完成"
+                    self.progress = 1.0
+                    self.statusText = "全部导入完成"
                     TSHaptics.notify(.success)
                 }
+                self.lastFinishCancelled = cancelled
+                self.finishSerial += 1
             }
         )
         batchTotal = importQueue.total
     }
+
+    // MARK: - Pipeline
 
     private func processSingleFile(
         sourceURL: URL,
@@ -450,12 +193,10 @@ struct ImportView: View {
         progressSpan: Double,
         destination: ImportDestination = ImportDestination()
     ) async -> TranscriptRecord? {
-        let didAccess = needsSecurityScope ? sourceURL.startAccessingSecurityScopedResource() : false
+        // 队列在入队时已申请安全作用域，这里不再重复申请。
+        _ = needsSecurityScope
         let backgroundLease = BackgroundTaskLease(name: "TinyScribe.ImportFile")
-        defer {
-            backgroundLease.end()
-            if didAccess { sourceURL.stopAccessingSecurityScopedResource() }
-        }
+        defer { backgroundLease.end() }
 
         do {
             statusText = "正在解码音频：\(sourceURL.lastPathComponent)…"
@@ -494,10 +235,11 @@ struct ImportView: View {
                 paraURL: paraURL
             )
 
-            let canCorrect = modelManager.autoCorrectionEnabled
-                && modelManager.activeLLMModel != nil
-                && entitlementManager.hasAccess(to: .unlimitedCorrections)
-            let asrWeight = canCorrect ? 0.65 : 0.85
+            let wantsCorrection = modelManager.autoCorrectionEnabled && modelManager.activeLLMModel != nil
+            let canCorrect = wantsCorrection && entitlementManager.hasAccess(to: .unlimitedCorrections)
+            if wantsCorrection && !canCorrect {
+                errorMessage = "转录已保存。今日免费本地 AI 修正次数（\(entitlementManager.quotaTracker.dailyLimit) 次）已用完，升级 Pro 可无限次修正。"
+            }
 
             statusText = "正在端侧离线转录…"
             let bias = modelManager.contextBias(incorporating: vocabularyStore, isPro: entitlementManager.isPro)
@@ -506,9 +248,10 @@ struct ImportView: View {
                 language: targetLang,
                 beam: UInt32(modelManager.beamWidth),
                 context: bias
-            ) { fraction, pos in
-                Task { @MainActor in
-                    self.progress = progressBase + progressSpan * (0.15 + asrWeight * fraction)
+            ) { [weak self] fraction, pos in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.progress = progressBase + progressSpan * (0.15 + 0.8 * fraction)
                     self.decodedPosition = pos
                 }
             }
@@ -537,32 +280,13 @@ struct ImportView: View {
                     statusText = "转录已保存，未能区分说话人：\(error.localizedDescription)"
                 }
             }
-            backgroundLease.end()
 
+            // 自动 AI 修正放到后台：转录完成即视为导入完成，记录立即出现在列表 / 详情。
             if canCorrect,
                !record.fullText.isEmpty,
                let llm = modelManager.activeLLMModel,
                let llmURL = modelManager.activeLLMModelURL {
-                let mode = modelManager.defaultCorrectionMode
-                let customPrompt: CustomPrompt? = entitlementManager.isPro
-                    ? modelManager.selectedCustomPromptID.flatMap { promptStore.prompt(id: $0) }
-                    : nil
-                let vocab = entitlementManager.isPro ? vocabularyStore : nil
-                let result = try await correctionService.correct(
-                    text: record.fullText,
-                    mode: mode,
-                    model: llm,
-                    modelURL: llmURL,
-                    customPrompt: customPrompt,
-                    vocabulary: vocab
-                ) { frac, msg in
-                    self.progress = progressBase + progressSpan * (0.80 + 0.20 * frac)
-                    self.statusText = msg
-                }
-                entitlementManager.consumeCorrectionQuotaIfNeeded()
-                mergeOrganization(into: &record)
-                record.applyCorrection(result)
-                transcriptStore.save(record)
+                startBackgroundCorrection(record: record, model: llm, modelURL: llmURL)
             }
 
             return record
@@ -572,6 +296,41 @@ struct ImportView: View {
             errorMessage = error.localizedDescription
             return nil
         }
+    }
+
+    private func startBackgroundCorrection(record: TranscriptRecord, model: LLMModelSpec, modelURL: URL) {
+        let mode = modelManager.defaultCorrectionMode
+        let customPrompt: CustomPrompt? = entitlementManager.isPro
+            ? modelManager.selectedCustomPromptID.flatMap { promptStore.prompt(id: $0) }
+            : nil
+        let vocab = entitlementManager.isPro ? vocabularyStore : nil
+        let id = record.id
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer { self.correctionTasks[id] = nil }
+            do {
+                let result = try await self.correctionService.correct(
+                    text: record.fullText,
+                    mode: mode,
+                    model: model,
+                    modelURL: modelURL,
+                    customPrompt: customPrompt,
+                    vocabulary: vocab
+                )
+                self.entitlementManager.consumeCorrectionQuotaIfNeeded()
+                var updated = record
+                if let latest = self.transcriptStore.records.first(where: { $0.id == id }) {
+                    updated = latest
+                }
+                updated.applyCorrection(result)
+                self.transcriptStore.save(updated)
+            } catch is CancellationError {
+                // 跳过修正，原始转写已保存。
+            } catch {
+                self.errorMessage = "原始转写已保存，但 AI 自动修正失败：\(error.localizedDescription)"
+            }
+        }
+        correctionTasks[id] = task
     }
 
     private func mergeOrganization(into record: inout TranscriptRecord) {
@@ -591,5 +350,273 @@ struct ImportView: View {
         } onCancel: {
             worker.cancel()
         }
+    }
+}
+
+// MARK: - 导入 Sheet
+
+struct ImportView: View {
+    @Bindable var session: ImportSessionController
+    let openModels: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var showPicker = false
+    @State private var showOptions = false
+    @State private var showPaywall = false
+
+    private let supportedTypes: [UTType] = [.audio, .movie, .mpeg4Audio, .mp3, .wav, .mpeg4Movie, .quickTimeMovie]
+
+    private var modelManager: ModelManager { session.modelManager }
+    private var transcriptStore: TranscriptStore { session.transcriptStore }
+    private var entitlementManager: EntitlementManager { session.entitlementManager }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if modelManager.installedLanguages.isEmpty {
+                        missingModel
+                    } else if session.isProcessing {
+                        progressSection
+                    } else {
+                        pickerSection
+                    }
+
+                    if !modelManager.installedLanguages.isEmpty {
+                        optionsSection
+                    }
+
+                    Text("也可以在「语音备忘录」「文件」或微信中点分享，选择「声记」直接导入。")
+                        .font(.footnote)
+                        .foregroundStyle(TSTheme.inkTertiary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 4)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 24)
+            }
+            .background(TSTheme.canvas.ignoresSafeArea())
+            .navigationTitle("导入音视频")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(session.isProcessing ? "后台继续" : "关闭") {
+                        dismiss()
+                    }
+                }
+            }
+            .fileImporter(
+                isPresented: $showPicker,
+                allowedContentTypes: supportedTypes,
+                allowsMultipleSelection: true
+            ) { result in
+                session.handlePickedFiles(result)
+            }
+            .sheet(isPresented: $showPaywall) {
+                PaywallView(
+                    entitlementManager: session.entitlementManager,
+                    highlightFeature: session.paywallFeature
+                )
+            }
+            .onChange(of: session.paywallFeature) { _, feature in
+                if feature != nil { showPaywall = true }
+            }
+            .alert("导入失败", isPresented: Binding(get: { session.errorMessage != nil && session.isSheetPresented }, set: { if !$0 { session.errorMessage = nil } })) {
+                Button("确定", role: .cancel) {}
+            } message: {
+                Text(session.errorMessage ?? "")
+            }
+            .onAppear {
+                session.isSheetPresented = true
+                session.consumeIncomingSharedFilesIfNeeded()
+            }
+            .onDisappear {
+                session.isSheetPresented = false
+            }
+            .onChange(of: session.actionBus.pendingImportURLs) { _, _ in
+                session.consumeIncomingSharedFilesIfNeeded()
+            }
+        }
+    }
+
+    // MARK: - Sections
+
+    private var pickerSection: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "square.and.arrow.down")
+                .font(.system(size: 34, weight: .regular))
+                .foregroundStyle(TSTheme.inkTertiary)
+                .padding(.top, 12)
+            Text("从文件中选择音频或视频")
+                .font(.headline)
+                .foregroundStyle(TSTheme.inkPrimary)
+            Text(entitlementManager.isPro ? "支持单个或批量导入 · M4A、MP3、WAV、MP4、MOV" : "M4A、MP3、WAV、MP4、MOV")
+                .font(.footnote)
+                .foregroundStyle(TSTheme.inkSecondary)
+            Button {
+                TSHaptics.impact(.light)
+                showPicker = true
+            } label: {
+                Text("选择文件")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 12)
+                    .background(TSTheme.inkPrimary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .padding(.bottom, 12)
+        }
+        .frame(maxWidth: .infinity)
+        .tsCardStyle(cornerRadius: 16, padding: 16)
+    }
+
+    private var progressSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(session.batchTotal > 1 ? "队列 \(session.batchIndex) / \(session.batchTotal)" : "正在转录")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(TSTheme.inkPrimary)
+                Spacer()
+                Text("\(Int((session.progress * 100).rounded()))%")
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(TSTheme.inkSecondary)
+            }
+
+            ProgressView(value: min(1, max(0, session.progress)))
+                .tint(TSTheme.aiIndigo)
+
+            HStack {
+                Text(session.statusText)
+                    .font(.footnote)
+                    .foregroundStyle(TSTheme.inkSecondary)
+                    .lineLimit(2)
+                Spacer()
+                if session.decodedPosition > 0 {
+                    Text(TranscriptExporter.formatClock(session.decodedPosition))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(TSTheme.inkTertiary)
+                }
+            }
+
+            if let langInfo = session.detectedLanguageInfo {
+                Text(langInfo)
+                    .font(.footnote)
+                    .foregroundStyle(TSTheme.inkSecondary)
+            }
+
+            HStack {
+                Text("关闭此页后导入会在后台继续")
+                    .font(.caption)
+                    .foregroundStyle(TSTheme.inkTertiary)
+                Spacer()
+                Button(role: .destructive) {
+                    session.cancel()
+                } label: {
+                    Text("取消导入")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(TSTheme.recordRed)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .tsCardStyle(cornerRadius: 16, padding: 16)
+    }
+
+    private var optionsSection: some View {
+        DisclosureGroup(isExpanded: $showOptions) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("目标语言")
+                        .foregroundStyle(TSTheme.inkPrimary)
+                    Spacer()
+                    Picker("目标语言", selection: Bindable(modelManager).selectedLanguageCode) {
+                        ForEach(modelManager.installedLanguages, id: \.self) { code in
+                            Text(ModelCatalog.languageLabel(for: code)).tag(code)
+                        }
+                    }
+                    .labelsHidden()
+                    .disabled((session.useAutoDetect && modelManager.hasLID) || session.isProcessing)
+                }
+
+                if modelManager.hasLID {
+                    Toggle("自动检测语种", isOn: $session.useAutoDetect)
+                        .tint(TSTheme.aiIndigo)
+                        .disabled(session.isProcessing)
+                }
+
+                if modelManager.activeLLMModel != nil {
+                    Toggle("导入后自动 AI 修正", isOn: Bindable(modelManager).autoCorrectionEnabled)
+                        .tint(TSTheme.aiIndigo)
+                        .disabled(session.isProcessing)
+                }
+
+                Divider()
+
+                HStack {
+                    Text("保存到文件夹")
+                        .foregroundStyle(TSTheme.inkPrimary)
+                    Spacer()
+                    Picker("保存到文件夹", selection: $session.destinationFolderID) {
+                        Text("未归档").tag(UUID?.none)
+                        ForEach(transcriptStore.folders) { folder in
+                            Text(folder.name).tag(Optional(folder.id))
+                        }
+                    }
+                    .labelsHidden()
+                }
+
+                HStack {
+                    Text("预设标签")
+                        .foregroundStyle(TSTheme.inkPrimary)
+                    Spacer()
+                    TextField("用逗号分隔", text: $session.destinationTags)
+                        .multilineTextAlignment(.trailing)
+                }
+
+                Toggle("导入后区分说话人", isOn: $session.autoDiarize)
+                    .tint(TSTheme.aiIndigo)
+            }
+            .font(.subheadline)
+            .padding(.top, 12)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("导入选项")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(TSTheme.inkPrimary)
+                Text(session.optionsSummary)
+                    .font(.footnote)
+                    .foregroundStyle(TSTheme.inkTertiary)
+                    .lineLimit(1)
+            }
+        }
+        .tint(TSTheme.inkSecondary)
+        .tsCardStyle(cornerRadius: 16, padding: 16)
+    }
+
+    private var missingModel: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "arrow.down.circle")
+                .font(.system(size: 34))
+                .foregroundStyle(TSTheme.inkTertiary)
+            Text("尚未安装离线语音模型")
+                .font(.headline)
+                .foregroundStyle(TSTheme.inkPrimary)
+            Text("下载至少一个语音语言包后，即可离线导入音视频。")
+                .font(.subheadline)
+                .foregroundStyle(TSTheme.inkSecondary)
+                .multilineTextAlignment(.center)
+            Button("去下载") {
+                dismiss()
+                openModels()
+            }
+            .font(.body.weight(.semibold))
+            .foregroundStyle(TSTheme.aiIndigo)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 20)
     }
 }

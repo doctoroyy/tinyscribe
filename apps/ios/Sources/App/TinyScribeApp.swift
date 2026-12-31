@@ -10,6 +10,7 @@ struct TinyScribeApp: App {
     @State private var promptStore = CustomPromptStore()
     @State private var entitlementManager = EntitlementManager()
     @State private var actionBus = AppActionBus.shared
+    /// 外部入口请求通道：MainTabView 处理后会重置为 .library。
     @State private var selectedTab: AppTab = .library
     private let engine = TinyASREngine()
 
@@ -59,6 +60,7 @@ struct TinyScribeApp: App {
 
     private func handleIncomingURL(_ url: URL) {
         if RecordingActivityAttributes.isRecordingURL(url) {
+            // 录音中则展开录音台；已结束则停留在首页。
             selectedTab = .record
             return
         }
@@ -82,12 +84,12 @@ struct TinyScribeApp: App {
                 try FileManager.default.removeItem(at: targetURL)
             }
             try FileManager.default.copyItem(at: url, to: targetURL)
-            selectedTab = .importFile
             actionBus.enqueueIncomingFiles([targetURL])
+            selectedTab = .importFile
         } catch {
             // Fallback: still attempt to pass the URL directly if copying failed.
-            selectedTab = .importFile
             actionBus.enqueueIncomingFiles([url])
+            selectedTab = .importFile
         }
     }
 }
