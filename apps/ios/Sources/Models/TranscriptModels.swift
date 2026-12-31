@@ -89,6 +89,7 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
     public var folderID: UUID?
     public var tags: [String] = []
     public var correctionGuardNotices: [String]?
+    public var completedActionItems: Set<String> = []
 
     public var hasCorrection: Bool {
         guard let c = correctedText?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
@@ -132,7 +133,8 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
         summaryModelID: String? = nil,
         summaryModelName: String? = nil,
         summarizedAt: Date? = nil,
-        summaryLatencySeconds: Double? = nil
+        summaryLatencySeconds: Double? = nil,
+        completedActionItems: Set<String> = []
     ) {
         self.id = id
         self.title = title
@@ -159,6 +161,7 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
         self.summaryModelName = summaryModelName
         self.summarizedAt = summarizedAt
         self.summaryLatencySeconds = summaryLatencySeconds
+        self.completedActionItems = completedActionItems
     }
 
     enum CodingKeys: String, CodingKey {
@@ -167,7 +170,7 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
         case correctedText, correctionMode, customPromptName, correctionModelID, correctionModelName
         case correctedAt, correctionLatencySeconds
         case summaryText, summaryModelID, summaryModelName, summarizedAt, summaryLatencySeconds
-        case folderID, tags, correctionGuardNotices
+        case folderID, tags, correctionGuardNotices, completedActionItems
     }
 
     public init(from decoder: Decoder) throws {
@@ -200,6 +203,7 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
         self.folderID = try c.decodeIfPresent(UUID.self, forKey: .folderID)
         self.tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
         self.correctionGuardNotices = try c.decodeIfPresent([String].self, forKey: .correctionGuardNotices)
+        self.completedActionItems = try c.decodeIfPresent(Set<String>.self, forKey: .completedActionItems) ?? []
     }
 
     public mutating func applyCorrection(_ result: CorrectionResult) {

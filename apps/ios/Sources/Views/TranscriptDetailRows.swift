@@ -2,8 +2,9 @@ import SwiftUI
 
 // MARK: - Transcript Segment Row
 
-/// One dialogue segment. Receives a plain isActive flag so that playback progress ticks never
-/// invalidate it; only the row that becomes active / inactive is re-rendered when the segment changes.
+/// One continuous book-style transcript paragraph. Receives a plain `isActive` flag so that
+/// high-frequency playback ticks never invalidate rows; only the row entering or leaving the
+/// active state re-renders when the active segment changes.
 struct TranscriptSegmentRow: View, Equatable {
     let segment: TranscriptSegment
     let isActive: Bool
@@ -22,70 +23,70 @@ struct TranscriptSegmentRow: View, Equatable {
     var body: some View {
         let speakerName = segment.speakerLabel?.isEmpty == false ? segment.speakerLabel! : nil
 
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                if let speakerName, let speakerID = segment.speakerID {
-                    Button {
-                        TSHaptics.impact(.light)
-                        onRenameSpeaker(speakerID, speakerName)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(SpeakerColors.initials(for: speakerName))
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 24, height: 24)
-                                .background(speakerColor, in: Circle())
+        HStack(alignment: .top, spacing: 12) {
+            // Subtle 2pt vertical reading indicator on the left edge when active
+            RoundedRectangle(cornerRadius: 1, style: .continuous)
+                .fill(isActive ? TSTheme.aiIndigo : Color.clear)
+                .frame(width: 2)
+                .padding(.vertical, 3)
 
-                            Text(speakerName)
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(speakerColor)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    if let speakerName, let speakerID = segment.speakerID {
+                        Button {
+                            TSHaptics.impact(.light)
+                            onRenameSpeaker(speakerID, speakerName)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(speakerColor)
+                                    .frame(width: 6, height: 6)
+                                Text(speakerName)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(TSTheme.inkSecondary)
+                            }
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("重命名说话人 \(speakerName)")
                     }
-                    .buttonStyle(.plain)
+
+                    if hasAudio {
+                        Button {
+                            TSHaptics.impact(.light)
+                            onSeek(segment.startTime)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: isActive ? "waveform" : "play.fill")
+                                    .font(.system(size: 9, weight: .semibold))
+                                Text(TranscriptExporter.formatClock(segment.startTime))
+                                    .font(.system(size: 12, weight: isActive ? .medium : .regular).monospacedDigit())
+                            }
+                            .foregroundStyle(isActive ? TSTheme.aiIndigo : TSTheme.inkTertiary)
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("跳转到 \(TranscriptExporter.formatClock(segment.startTime)) 播放")
+                    } else {
+                        Text(TranscriptExporter.formatClock(segment.startTime))
+                            .font(.system(size: 12).monospacedDigit())
+                            .foregroundStyle(TSTheme.inkTertiary)
+                    }
+
+                    Spacer(minLength: 0)
                 }
 
-                Text("\(TranscriptExporter.formatClock(segment.startTime)) - \(TranscriptExporter.formatClock(segment.endTime))")
-                    .font(.caption2.weight(.medium).monospacedDigit())
-                    .foregroundStyle(isActive ? TSTheme.aiIndigo : TSTheme.inkTertiary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(
-                        Capsule().fill(isActive ? TSTheme.aiIndigo.opacity(0.14) : TSTheme.surfaceSecondary)
-                    )
-
-                Spacer()
-
-                if isActive {
-                    Image(systemName: "waveform")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(TSTheme.aiIndigo)
-                }
-            }
-
-            Button {
-                if hasAudio {
-                    TSHaptics.impact(.light)
-                    onSeek(segment.startTime)
-                }
-            } label: {
+                // Selectable body text (not wrapped in a Button so users can freely select & copy)
                 Text(segment.text)
                     .font(.system(size: 16))
                     .foregroundStyle(TSTheme.inkPrimary)
-                    .lineSpacing(5)
+                    .lineSpacing(6)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
             }
-            .buttonStyle(.plain)
         }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: TSTheme.radiusSmall, style: .continuous)
-                .fill(isActive ? AnyShapeStyle(TSTheme.aiIndigo.opacity(0.09)) : AnyShapeStyle(TSTheme.cardSurfaceGradient))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: TSTheme.radiusSmall, style: .continuous)
-                .strokeBorder(isActive ? TSTheme.aiIndigo.opacity(0.45) : TSTheme.border, lineWidth: isActive ? 1.3 : 0.8)
-        )
+        .padding(.vertical, 10)
     }
 }
 
