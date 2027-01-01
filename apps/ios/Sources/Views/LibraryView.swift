@@ -1055,6 +1055,32 @@ private struct FolderManagementView: View {
     @State private var renameText = ""
     @State private var deleting: Folder?
 
+    private func folderRow(_ folder: Folder) -> some View {
+        let itemCount = transcriptStore.records.filter { $0.folderID == folder.id }.count
+        return HStack {
+            Label(folder.name, systemImage: "folder")
+                .foregroundStyle(TSTheme.inkPrimary)
+            Spacer()
+            Text("\(itemCount) 条")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(TSTheme.inkTertiary)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) {
+                deleting = folder
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            Button {
+                renaming = folder
+                renameText = folder.name
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            .tint(TSTheme.inkSecondary)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -1076,29 +1102,7 @@ private struct FolderManagementView: View {
                             .foregroundStyle(TSTheme.inkTertiary)
                     } else {
                         ForEach(transcriptStore.folders) { folder in
-                            let itemCount = transcriptStore.records.filter { $0.folderID == folder.id }.count
-                            HStack {
-                                Label(folder.name, systemImage: "folder")
-                                    .foregroundStyle(TSTheme.inkPrimary)
-                                Spacer()
-                                Text("\(itemCount) 条")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(TSTheme.inkTertiary)
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) {
-                                    deleting = folder
-                                } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
-                                Button {
-                                    renaming = folder
-                                    renameText = folder.name
-                                } label: {
-                                    Label("重命名", systemImage: "pencil")
-                                }
-                                .tint(TSTheme.inkSecondary)
-                            }
+                            folderRow(folder)
                         }
                     }
                 }
