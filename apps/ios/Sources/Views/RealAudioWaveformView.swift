@@ -11,6 +11,7 @@ struct RealAudioWaveformView: View {
     let duration: TimeInterval
     let onSeek: (TimeInterval) -> Void
     var compact: Bool = false
+    var mini: Bool = false
 
     @State private var dragTime: TimeInterval? = nil
     @State private var isDragging = false
@@ -20,24 +21,27 @@ struct RealAudioWaveformView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var barWidth: CGFloat { compact ? 2 : 2.5 }
-    private var gap: CGFloat { compact ? 1.5 : 1.75 }
-    private var waveHeight: CGFloat { compact ? 28 : 44 }
+    private var barWidth: CGFloat { mini ? 2 : (compact ? 2 : 2.5) }
+    private var gap: CGFloat { mini ? 1.5 : (compact ? 1.5 : 1.75) }
+    private var waveHeight: CGFloat { mini ? 24 : (compact ? 28 : 44) }
     /// 进度线上下超出波形的长度。
-    private var lineOverhang: CGFloat { compact ? 3 : 4 }
+    private var lineOverhang: CGFloat { mini ? 2.5 : (compact ? 3 : 4) }
+    private var verticalInset: CGFloat { mini ? lineOverhang + 2 : lineOverhang + 3 }
 
     init(
         samples: [Float],
         currentTime: TimeInterval,
         duration: TimeInterval,
         onSeek: @escaping (TimeInterval) -> Void,
-        compact: Bool = false
+        compact: Bool = false,
+        mini: Bool = false
     ) {
         self.samples = samples
         self.currentTime = currentTime
         self.duration = duration
         self.onSeek = onSeek
         self.compact = compact
+        self.mini = mini
     }
 
     private var hasSamples: Bool { !samples.isEmpty }
@@ -58,16 +62,16 @@ struct RealAudioWaveformView: View {
 
                 if isDragging, let t = dragTime {
                     timeBubble(time: t)
-                        .position(x: bubbleX(progress: progress, width: width), y: compact ? -16 : -22)
+                        .position(x: bubbleX(progress: progress, width: width), y: (mini || compact) ? -18 : -22)
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
                 }
             }
-            .padding(.vertical, lineOverhang + 3)
+            .padding(.vertical, verticalInset)
             .contentShape(Rectangle())
             .simultaneousGesture(tapGesture(width: width))
             .simultaneousGesture(scrubGesture(width: width))
         }
-        .frame(height: waveHeight + 2 * (lineOverhang + 3))
+        .frame(height: waveHeight + 2 * verticalInset)
         .accessibilityElement()
         .accessibilityLabel("播放进度")
         .accessibilityValue("已播放 \(clock(currentTime))，共 \(clock(duration))")
@@ -92,26 +96,28 @@ struct RealAudioWaveformView: View {
             let rect: CGRect
             let color: Color
             if bars.isEmpty {
-                // 加载中 / 无波形数据：平静的水平细线
+                // 加载中 / 无波形数据：克制的平静水平细线（绝不伪造波形）
                 rect = CGRect(x: CGFloat(i) * step + (step - w) / 2, y: midY - 1.5, width: w, height: 3)
-                color = played ? TSTheme.inkTertiary : TSTheme.inkQuaternary.opacity(0.6)
+                color = played ? TSTheme.inkTertiary : TSTheme.inkQuaternary.opacity(0.55)
             } else {
-                let amp = CGFloat(min(1, max(0, bars[i])))
-                let h = max(3, amp * size.height)
+                let rawAmp = CGFloat(min(1, max(0, bars[i])))
+                // 轻度视觉压缩，让安静录音也能看出真实的起伏层次，同时保留真实峰值
+                let shaped = rawAmp > 0 ? pow(rawAmp, 0.78) : 0
+                let h = max(3.5, shaped * size.height)
                 rect = CGRect(x: CGFloat(i) * step + (step - w) / 2, y: midY - h / 2, width: w, height: h)
                 color = played ? TSTheme.inkPrimary : TSTheme.inkQuaternary
             }
             ctx.fill(Path(roundedRect: rect, cornerRadius: w / 2), with: .color(color))
         }
 
-        // 进度线：1.5pt 墨蓝竖线，顶端 5pt 圆点
+        // 进度线：1.5pt 朱红竖线，非迷你/紧凑模式顶端带 5pt 圆点
         let px = min(max(0.75, CGFloat(progress) * size.width), max(0.75, size.width - 0.75))
         var line = Path()
         line.move(to: CGPoint(x: px, y: -lineOverhang))
         line.addLine(to: CGPoint(x: px, y: size.height + lineOverhang))
-        ctx.stroke(line, with: .color(TSTheme.accent), lineWidth: 1.5)
-        if !compact {
-            ctx.fill(Path(ellipseIn: CGRect(x: px - 2.5, y: -lineOverhang - 2.5, width: 5, height: 5)), with: .color(TSTheme.accent))
+        ctx.stroke(line, with: .color(TSTheme.record), lineWidth: 1.5)
+        if !compact && !mini {
+            ctx.fill(Path(ellipseIn: CGRect(x: px - 2.5, y: -lineOverhang - 2.5, width: 5, height: 5)), with: .color(TSTheme.record))
         }
     }
 
@@ -184,7 +190,7 @@ struct RealAudioWaveformView: View {
     private func timeBubble(time: TimeInterval) -> some View {
         VStack(spacing: 1) {
             Text(preciseClock(time))
-                .font(.system(size: compact ? 12 : 13, weight: .semibold).monospacedDigit())
+                .font(.system(size: (mini || compact) ? 12 : 13, weight: .semibold).monospacedDigit())
                 .foregroundStyle(TSTheme.inkPrimary)
             if fineMode {
                 Text("精细调整")
@@ -211,6 +217,9 @@ struct RealAudioWaveformView: View {
 
     private func barCount(for width: CGFloat) -> Int {
         let n = Int((width + gap) / (barWidth + gap))
+        if mini {
+            return min(68, max(36, n))
+        }
         return min(80, max(64, n))
     }
 

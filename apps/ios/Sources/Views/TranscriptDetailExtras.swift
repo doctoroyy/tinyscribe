@@ -1,5 +1,260 @@
 import SwiftUI
 
+// MARK: - Bottom Mini Real-Waveform Player Bar (Isolated Leaf View)
+
+/// Isolated leaf view that observes `playback.currentTime`, `playback.isPlaying`, and
+/// `playback.playbackRate` so high-frequency ticks never re-render `TranscriptDetailView`
+/// or its `ScrollView`. Height ~52pt.
+struct MiniAudioWaveformPlayerBar: View {
+    let playback: AudioPlaybackService
+    let audioURL: URL?
+    let fallbackDuration: Double
+
+    /// Real amplitude samples extracted via `AudioWaveformExtractor.waveform(for:)`.
+    @State private var waveformSamples: [Float] = []
+
+    private let cycleRates: [Float] = [1.0, 1.5, 2.0]
+
+    private func nextRate(after current: Float) -> Float {
+        if let idx = cycleRates.firstIndex(where: { abs($0 - current) < 0.05 }) {
+            return cycleRates[(idx + 1) % cycleRates.count]
+        }
+        return 1.0
+    }
+
+    private func formatRate(_ rate: Float) -> String {
+        if abs(rate - 1.0) < 0.05 { return "1×" }
+        if abs(rate - 1.5) < 0.05 { return "1.5×" }
+        if abs(rate - 2.0) < 0.05 { return "2×" }
+        return String(format: "%.2g×", rate)
+    }
+
+    var body: some View {
+        let effectiveDuration = max(1, playback.duration > 0 ? playback.duration : fallbackDuration)
+
+        HStack(spacing: 10) {
+            Button {
+                TSHaptics.impact(.light)
+                playback.togglePlayPause()
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(TSTheme.inkPrimary)
+                        .frame(width: 36, height: 36)
+                    Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(TSTheme.surface)
+                        .offset(x: playback.isPlaying ? 0 : 1)
+                }
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(playback.isPlaying ? "暂停播放" : "开始播放")
+
+            RealAudioWaveformView(
+                samples: waveformSamples,
+                currentTime: playback.currentTime,
+                duration: effectiveDuration,
+                onSeek: { time in
+                    playback.seek(to: min(effectiveDuration, max(0, time)), autoPlay: playback.isPlaying)
+                },
+                compact: true,
+                mini: true
+            )
+
+            Button {
+                TSHaptics.impact(.light)
+                playback.playbackRate = nextRate(after: playback.playbackRate)
+            } label: {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(formatRate(playback.playbackRate))
+                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(TSTheme.inkPrimary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(TSTheme.fill, in: Capsule())
+
+                    Text(TranscriptExporter.formatClock(playback.currentTime))
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(TSTheme.inkTertiary)
+                }
+                .frame(minWidth: 46, minHeight: 44, alignment: .trailing)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("切换播放倍速，当前 \(formatRate(playback.playbackRate))")
+            .accessibilityHint("轻点在 1 倍、1.5 倍、2 倍之间切换")
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 52)
+        .task(id: audioURL) {
+            guard let audioURL else {
+                waveformSamples = []
+                return
+            }
+            let samples = await AudioWaveformExtractor.waveform(for: audioURL)
+            guard !Task.isCancelled else { return }
+            waveformSamples = samples
+        }
+    }
+}
+
+// MARK: - Restrained 36pt Background AI Status Strip
+
+/// Compact 36pt strip displayed directly beneath the segmented control while local AI correction
+/// or summary generation is running. Never pushes body text off the first screen, never exposes
+/// engine jargon, and wires its "跳过" button to cancel both local and background tasks.
+struct BackgroundAIStatusStrip: View {
+    let correctionService: TranscriptCorrectionService
+    let onSkip: () -> Void
+
+    private var statusTitle: String {
+        if correctionService.isDeferredUntilForeground {
+            return "原文已保存 · 回到前台后继续 AI 整理"
+        }
+        if correctionService.isSummarizing {
+            return "正在生成摘要与待办…"
+        }
+        return "原文已保存可先复制 · AI 整理中…"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(TSTheme.record)
+
+                Text(statusTitle)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(TSTheme.inkSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 8)
+
+                Button {
+                    TSHaptics.impact(.light)
+                    onSkip()
+                } label: {
+                    Text("跳过")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(TSTheme.record)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("跳过 AI 整理")
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 34)
+
+            GeometryReader { geo in
+                let clamped = min(1, max(0.06, correctionService.progress))
+                ZStack(alignment: .leading) {
+                    Rectangle()
+                        .fill(TSTheme.separator.opacity(0.4))
+                    Rectangle()
+                        .fill(TSTheme.record)
+                        .frame(width: geo.size.width * clamped)
+                        .animation(.easeOut(duration: 0.25), value: clamped)
+                }
+            }
+            .frame(height: 2)
+        }
+        .frame(height: 36)
+        .background(TSTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(TSTheme.separator.opacity(0.7), lineWidth: 0.5)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
+// MARK: - Bottom 4-Button Primary Action Toolbar
+
+/// Four one-tap Chinese labeled primary actions fixed at the bottom of the detail screen:
+/// 复制 · 换风格 · 编辑 · 分享.
+struct DetailActionToolbar: View {
+    let isEditing: Bool
+    let justCopied: Bool
+    let isAIBusy: Bool
+    let onCopy: () -> Void
+    let onChangeStyle: () -> Void
+    let onToggleEdit: () -> Void
+    let onShare: () -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            actionButton(
+                title: justCopied ? "已复制" : "复制",
+                icon: justCopied ? "checkmark" : "doc.on.doc",
+                tint: justCopied ? TSTheme.record : TSTheme.inkPrimary,
+                disabled: false,
+                action: onCopy
+            )
+
+            actionButton(
+                title: "换风格",
+                icon: "wand.and.stars",
+                tint: TSTheme.inkPrimary,
+                disabled: isEditing || isAIBusy,
+                action: onChangeStyle
+            )
+
+            actionButton(
+                title: isEditing ? "保存" : "编辑",
+                icon: isEditing ? "checkmark.circle.fill" : "pencil",
+                tint: isEditing ? TSTheme.record : TSTheme.inkPrimary,
+                disabled: false,
+                action: onToggleEdit
+            )
+
+            actionButton(
+                title: "分享",
+                icon: "square.and.arrow.up",
+                tint: TSTheme.inkPrimary,
+                disabled: isEditing,
+                action: onShare
+            )
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 6)
+        .padding(.bottom, 6)
+    }
+
+    private func actionButton(
+        title: String,
+        icon: String,
+        tint: Color,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            TSHaptics.impact(.light)
+            action()
+        } label: {
+            VStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .medium))
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .foregroundStyle(disabled ? TSTheme.inkQuaternary : tint)
+            .frame(maxWidth: .infinity, minHeight: 46)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityLabel(title)
+    }
+}
+
+// MARK: - Legacy / Reusable Organization & Speaker Components
+
 struct TranscriptOrganizationCard: View {
     @Binding var record: TranscriptRecord
     let transcriptStore: TranscriptStore
@@ -13,11 +268,11 @@ struct TranscriptOrganizationCard: View {
             HStack(alignment: .center, spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(TSTheme.aiIndigo.opacity(0.12))
+                        .fill(TSTheme.fill)
                         .frame(width: 36, height: 36)
                     Image(systemName: "folder.fill")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(TSTheme.aiIndigo)
+                        .foregroundStyle(TSTheme.inkSecondary)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -32,14 +287,13 @@ struct TranscriptOrganizationCard: View {
                     } else {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 5) {
-                                ForEach(Array(record.tags.enumerated()), id: \.element) { idx, tag in
-                                    let tint = TSTheme.speakerPalette[idx % TSTheme.speakerPalette.count]
+                                ForEach(record.tags, id: \.self) { tag in
                                     Text("#\(tag)")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(tint)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(TSTheme.inkSecondary)
                                         .padding(.horizontal, 7)
                                         .padding(.vertical, 2)
-                                        .background(tint.opacity(0.12), in: Capsule())
+                                        .background(TSTheme.fill, in: Capsule())
                                 }
                             }
                         }
@@ -190,7 +444,7 @@ struct SpeakerDiarizationCard: View {
             HStack {
                 Label("端侧说话人区分", systemImage: "person.2.wave.2.fill")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(TSTheme.warmAmber)
+                    .foregroundStyle(TSTheme.inkPrimary)
                 Spacer()
                 if isRunning {
                     ProgressView().controlSize(.small)
@@ -205,7 +459,7 @@ struct SpeakerDiarizationCard: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .background(TSTheme.warmAmber, in: Capsule())
+                    .background(TSTheme.record, in: Capsule())
                     .disabled(!audioAvailable || record.segments.isEmpty || disabled)
                     .opacity((!audioAvailable || record.segments.isEmpty || disabled) ? 0.45 : 1)
                 }
@@ -249,8 +503,7 @@ struct SpeakerDiarizationCard: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
-                                .background(tint.opacity(0.11), in: Capsule())
-                                .overlay(Capsule().strokeBorder(tint.opacity(0.28), lineWidth: 0.8))
+                                .background(TSTheme.fill, in: Capsule())
                             }
                             .buttonStyle(.plain)
                             .disabled(isRunning)
@@ -290,7 +543,7 @@ enum SpeakerColors {
         guard let id, let index = record.speakers.firstIndex(where: { $0.id == id }) else {
             return TSTheme.inkTertiary
         }
-        return TSTheme.speakerPalette[index % TSTheme.speakerPalette.count]
+        return TSTheme.speakerDot(at: index)
     }
 
     static func initials(for label: String) -> String {
