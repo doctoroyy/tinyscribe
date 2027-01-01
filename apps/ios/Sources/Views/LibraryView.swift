@@ -1127,7 +1127,7 @@ private struct FolderManagementView: View {
                 Button("取消", role: .cancel) { renaming = nil }
                 Button("保存") {
                     if let folder = renaming {
-                        transcriptStore.renameFolder(id: folder.id, to: renameText)
+                        transcriptStore.renameFolder(id: folder.id, name: renameText)
                     }
                     renaming = nil
                 }
