@@ -363,9 +363,12 @@ final class ImportSessionController {
 struct ImportView: View {
     @Bindable var session: ImportSessionController
     let openModels: () -> Void
+    var autoOpenPickerOnAppear: Bool = false
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
     @State private var showPicker = false
+    @State private var didAutoOpenPicker = false
     @State private var showOptions = false
     @State private var showPaywall = false
 
@@ -375,11 +378,15 @@ struct ImportView: View {
     private var transcriptStore: TranscriptStore { session.transcriptStore }
     private var entitlementManager: EntitlementManager { session.entitlementManager }
 
+    private var defaultZhSpec: ASRModelSpec {
+        ModelCatalog.allModels.first(where: { $0.id == "zh" }) ?? ModelCatalog.allModels[0]
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    if modelManager.installedLanguages.isEmpty {
+                VStack(alignment: .leading, spacing: 18) {
+                    if modelManager.installedLanguages.isEmpty || !modelManager.hasVAD {
                         missingModel
                     } else if session.isProcessing {
                         progressSection
@@ -387,7 +394,7 @@ struct ImportView: View {
                         pickerSection
                     }
 
-                    if !modelManager.installedLanguages.isEmpty {
+                    if !modelManager.installedLanguages.isEmpty && modelManager.hasVAD {
                         optionsSection
                     }
 
@@ -436,6 +443,14 @@ struct ImportView: View {
             .onAppear {
                 session.isSheetPresented = true
                 session.consumeIncomingSharedFilesIfNeeded()
+                if autoOpenPickerOnAppear,
+                   !didAutoOpenPicker,
+                   !session.isProcessing,
+                   !modelManager.installedLanguages.isEmpty,
+                   modelManager.hasVAD {
+                    didAutoOpenPicker = true
+                    showPicker = true
+                }
             }
             .onDisappear {
                 session.isSheetPresented = false
@@ -451,15 +466,16 @@ struct ImportView: View {
     private var pickerSection: some View {
         VStack(spacing: 14) {
             Image(systemName: "square.and.arrow.down")
-                .font(.system(size: 34, weight: .regular))
-                .foregroundStyle(TSTheme.inkTertiary)
-                .padding(.top, 12)
+                .font(.system(size: 32, weight: .regular))
+                .foregroundStyle(TSTheme.record)
+                .padding(.top, 10)
             Text("从文件中选择音频或视频")
                 .font(.headline)
                 .foregroundStyle(TSTheme.inkPrimary)
-            Text(entitlementManager.isPro ? "支持单个或批量导入 · M4A、MP3、WAV、MP4、MOV" : "M4A、MP3、WAV、MP4、MOV")
+            Text(entitlementManager.isPro ? "支持单个或批量导入 · M4A、MP3、WAV、MP4、MOV" : "M4A、MP3、WAV、MP4、MOV（批量导入需 Pro）")
                 .font(.footnote)
                 .foregroundStyle(TSTheme.inkSecondary)
+                .multilineTextAlignment(.center)
             Button {
                 TSHaptics.impact(.light)
                 showPicker = true
@@ -469,13 +485,18 @@ struct ImportView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 28)
                     .padding(.vertical, 12)
-                    .background(TSTheme.inkPrimary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(TSTheme.record, in: Capsule())
             }
             .buttonStyle(.plain)
-            .padding(.bottom, 12)
+            .padding(.bottom, 10)
         }
         .frame(maxWidth: .infinity)
-        .tsCardStyle(cornerRadius: 16, padding: 16)
+        .padding(16)
+        .background(TSTheme.surface, in: RoundedRectangle(cornerRadius: TSTheme.radiusMedium, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: TSTheme.radiusMedium, style: .continuous)
+                .strokeBorder(TSTheme.separator.opacity(scheme == .dark ? 0.8 : 0.65), lineWidth: 0.5)
+        )
     }
 
     private var progressSection: some View {
@@ -491,7 +512,7 @@ struct ImportView: View {
             }
 
             ProgressView(value: min(1, max(0, session.progress)))
-                .tint(TSTheme.aiIndigo)
+                .tint(TSTheme.record)
 
             HStack {
                 Text(session.statusText)
@@ -522,13 +543,18 @@ struct ImportView: View {
                 } label: {
                     Text("取消导入")
                         .font(.footnote.weight(.semibold))
-                        .foregroundStyle(TSTheme.recordRed)
+                        .foregroundStyle(TSTheme.destructive)
                 }
                 .buttonStyle(.plain)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .tsCardStyle(cornerRadius: 16, padding: 16)
+        .padding(16)
+        .background(TSTheme.surface, in: RoundedRectangle(cornerRadius: TSTheme.radiusMedium, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: TSTheme.radiusMedium, style: .continuous)
+                .strokeBorder(TSTheme.separator.opacity(scheme == .dark ? 0.8 : 0.65), lineWidth: 0.5)
+        )
     }
 
     private var optionsSection: some View {
@@ -549,13 +575,13 @@ struct ImportView: View {
 
                 if modelManager.hasLID {
                     Toggle("自动检测语种", isOn: $session.useAutoDetect)
-                        .tint(TSTheme.aiIndigo)
+                        .tint(TSTheme.record)
                         .disabled(session.isProcessing)
                 }
 
                 if modelManager.activeLLMModel != nil {
-                    Toggle("导入后自动 AI 修正", isOn: Bindable(modelManager).autoCorrectionEnabled)
-                        .tint(TSTheme.aiIndigo)
+                    Toggle("导入后自动 AI 整理", isOn: Bindable(modelManager).autoCorrectionEnabled)
+                        .tint(TSTheme.record)
                         .disabled(session.isProcessing)
                 }
 
@@ -583,7 +609,7 @@ struct ImportView: View {
                 }
 
                 Toggle("导入后区分说话人", isOn: $session.autoDiarize)
-                    .tint(TSTheme.aiIndigo)
+                    .tint(TSTheme.record)
             }
             .font(.subheadline)
             .padding(.top, 12)
@@ -599,29 +625,96 @@ struct ImportView: View {
             }
         }
         .tint(TSTheme.inkSecondary)
-        .tsCardStyle(cornerRadius: 16, padding: 16)
+        .padding(16)
+        .background(TSTheme.surface, in: RoundedRectangle(cornerRadius: TSTheme.radiusMedium, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: TSTheme.radiusMedium, style: .continuous)
+                .strokeBorder(TSTheme.separator.opacity(scheme == .dark ? 0.8 : 0.65), lineWidth: 0.5)
+        )
     }
 
     private var missingModel: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "arrow.down.circle")
-                .font(.system(size: 34))
-                .foregroundStyle(TSTheme.inkTertiary)
-            Text("尚未安装离线语音模型")
+        let state = modelManager.downloadStates[defaultZhSpec.id] ?? .idle
+        let approxMB = Int((defaultZhSpec.approxSizeMB + ModelCatalog.sileroVAD.approxSizeMB + ModelCatalog.tinyPar.approxSizeMB).rounded())
+
+        return VStack(spacing: 14) {
+            Image(systemName: "waveform.badge.mic")
+                .font(.system(size: 32))
+                .foregroundStyle(TSTheme.record)
+            Text("一键准备中文离线语音")
                 .font(.headline)
                 .foregroundStyle(TSTheme.inkPrimary)
-            Text("下载至少一个语音语言包后，即可离线导入音视频。")
+            Text("约 \(approxMB) MB · 纯本地转写不上传，准备完成后即可直接导入。")
                 .font(.subheadline)
                 .foregroundStyle(TSTheme.inkSecondary)
                 .multilineTextAlignment(.center)
-            Button("去下载") {
+
+            switch state {
+            case .idle:
+                Button {
+                    TSHaptics.impact(.medium)
+                    modelManager.downloadModel(defaultZhSpec)
+                } label: {
+                    Text("立即准备")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 12)
+                        .background(TSTheme.record, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+            case .downloading(let progress):
+                VStack(spacing: 6) {
+                    ProgressView(value: min(1, max(0, progress)))
+                        .tint(TSTheme.record)
+                    HStack {
+                        Text("正在下载… \(Int((progress * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(TSTheme.inkSecondary)
+                        Spacer()
+                        Button("取消") {
+                            modelManager.cancelDownload(id: defaultZhSpec.id)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(TSTheme.inkTertiary)
+                    }
+                }
+                .padding(.horizontal, 8)
+
+            case .decompressing:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).tint(TSTheme.record)
+                    Text("正在配置离线语音包…")
+                        .font(.footnote)
+                        .foregroundStyle(TSTheme.inkSecondary)
+                }
+
+            case .failed(let message):
+                Text("下载失败：\(message)")
+                    .font(.caption)
+                    .foregroundStyle(TSTheme.destructive)
+                    .multilineTextAlignment(.center)
+                Button("重试") {
+                    modelManager.downloadModel(defaultZhSpec)
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(TSTheme.record)
+            }
+
+            Button("去设置选择其他语种") {
                 dismiss()
                 openModels()
             }
-            .font(.body.weight(.semibold))
-            .foregroundStyle(TSTheme.aiIndigo)
+            .font(.footnote)
+            .foregroundStyle(TSTheme.inkTertiary)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 20)
+        .padding(20)
+        .background(TSTheme.surface, in: RoundedRectangle(cornerRadius: TSTheme.radiusMedium, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: TSTheme.radiusMedium, style: .continuous)
+                .strokeBorder(TSTheme.separator.opacity(scheme == .dark ? 0.8 : 0.65), lineWidth: 0.5)
+        )
     }
 }

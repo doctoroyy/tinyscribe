@@ -37,13 +37,15 @@ final class RecordingSessionController {
     private(set) var levelHistory: [Float] = []
     private(set) var committedWords: [TimedWord] = []
     private(set) var partialWords: [TimedWord] = []
+    /// 正在后台进行 AI 整理的记录 ID 集合（供首页卡片与详情页实时展示「整理中」状态）。
+    private(set) var backgroundCorrectionIDs: Set<UUID> = []
     var errorMessage: String?
     /// 非错误的轻提示（例如「录音太短，未保存」）。
     var noticeMessage: String?
     private(set) var outcome: Outcome?
     /// 每次产生新结果时递增，便于视图用 onChange 观察。
     private(set) var outcomeSerial = 0
-    /// 缺少语音模型时置为 true，主屏弹出「去下载」提示。
+    /// 缺少语音模型时置为 true，主屏弹出就地一键下载引导弹层。
     var missingModelPrompt = false
 
     @ObservationIgnored private let engine: TinyASREngine
@@ -97,6 +99,10 @@ final class RecordingSessionController {
     /// 录音已最小化：仍在录音（或正在收尾），但录音台没有展示。
     var isMinimized: Bool { isActive && !isStagePresented }
 
+    func isBackgroundCorrecting(_ id: UUID) -> Bool {
+        backgroundCorrectionIDs.contains(id)
+    }
+
     var statusText: String {
         switch phase {
         case .idle:
@@ -136,7 +142,7 @@ final class RecordingSessionController {
             isStagePresented = true
             return
         }
-        let lang = modelManager.selectedLanguageCode
+        let lang = resolvedLanguageCode()
         guard modelManager.modelSpec(supporting: lang) != nil, modelManager.hasVAD else {
             missingModelPrompt = true
             return
@@ -172,7 +178,7 @@ final class RecordingSessionController {
         guard phase == .idle else { return }
         errorMessage = nil
         noticeMessage = nil
-        let lang = modelManager.selectedLanguageCode
+        let lang = resolvedLanguageCode()
         guard let spec = modelManager.modelSpec(supporting: lang), modelManager.hasVAD else {
             missingModelPrompt = true
             isStagePresented = false
@@ -191,7 +197,6 @@ final class RecordingSessionController {
             errorMessage = AudioCaptureError.permissionDenied.localizedDescription
             return
         }
-        // 准备期间用户可能已经丢弃。
 
         do {
             let paraURL = (modelManager.autoParagraphEnabled && modelManager.hasPara) ? modelManager.paraURL : nil
@@ -304,7 +309,7 @@ final class RecordingSessionController {
         RecordingLiveActivityManager.shared.update(isPaused: isUserPaused || captureState != .recording, elapsed: elapsedSeconds)
     }
 
-    /// 停止录音：结束采集、保存原始记录，并立刻产出结果让主屏进入详情页。
+    /// 停止录音：结束采集、保存原始记录，并先发布导航结果再关闭录音台，无缝直达详情页。
     /// 自动 AI 修正放到后台异步执行，不阻塞跳转。
     func stopAndSave() async {
         guard phase == .recording else { return }
@@ -317,23 +322,24 @@ final class RecordingSessionController {
         let finalWords = await finishCapture()
         let assembled = WordAssembler.assembleText(from: finalWords)
         phase = .idle
-        isStagePresented = false
 
         guard !assembled.isEmpty || elapsedSeconds >= 0.5 else {
+            isStagePresented = false
             removeTemporaryAudio()
             noticeMessage = "录音太短，未保存"
             publish(.tooShort)
             return
         }
 
+        let now = Date()
         let df = DateFormatter()
         df.dateFormat = "MM-dd HH:mm"
-        let title = assembled.isEmpty
-            ? "录音 \(df.string(from: Date()))"
-            : String(assembled.prefix(24)).replacingOccurrences(of: "\n", with: " ")
+        let title = "录音 \(df.string(from: now))"
 
         let record = TranscriptRecord(
             title: title,
+            createdAt: now,
+            updatedAt: now,
             duration: max(elapsedSeconds, finalWords.last?.end ?? 0),
             languageCode: modelManager.selectedLanguageCode,
             sourceType: .microphone,
@@ -345,8 +351,9 @@ final class RecordingSessionController {
         currentRecordingURL = nil
         TSHaptics.notify(.success)
 
-        // 先发布结果，界面立即进入详情；修正随后在后台进行。
+        // 先发布结果让底层 NavigationStack 同步推入详情页，再收起全屏录音台，消除回到列表的闪屏。
         publish(.saved(record.id))
+        isStagePresented = false
 
         if modelManager.autoCorrectionEnabled,
            !assembled.isEmpty,
@@ -378,12 +385,26 @@ final class RecordingSessionController {
         publish(.discarded)
     }
 
-    /// 取消某条记录仍在后台进行的自动修正。
+    /// 取消某条记录仍在后台进行的自动修正（供详情页与首页直接调用）。
     func cancelBackgroundCorrection(for id: UUID) {
         backgroundCorrectionTasks[id]?.cancel()
+        backgroundCorrectionTasks[id] = nil
+        backgroundCorrectionIDs.remove(id)
     }
 
     // MARK: - Private
+
+    private func resolvedLanguageCode() -> String {
+        let current = modelManager.selectedLanguageCode
+        if modelManager.modelSpec(supporting: current) != nil {
+            return current
+        }
+        if let first = modelManager.installedLanguages.first {
+            modelManager.selectedLanguageCode = first
+            return first
+        }
+        return current
+    }
 
     private func publish(_ value: Outcome) {
         outcome = value
@@ -441,6 +462,7 @@ final class RecordingSessionController {
         let vocab = entitlementManager.isPro ? vocabularyStore : nil
         correctionService.adoptFinalizationLease(lease)
         let id = record.id
+        backgroundCorrectionIDs.insert(id)
         let task = Task { [weak self] in
             guard let self else {
                 lease.end()
@@ -449,6 +471,7 @@ final class RecordingSessionController {
             defer {
                 lease.end()
                 self.backgroundCorrectionTasks[id] = nil
+                self.backgroundCorrectionIDs.remove(id)
                 self.correctionService.adoptFinalizationLease(nil)
             }
             do {
