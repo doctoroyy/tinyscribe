@@ -272,7 +272,7 @@ final class RegressionFixTests: XCTestCase {
     }
 
     func testBundleVersionIsUpdated() {
-        XCTAssertEqual(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, "2.0.0")
-        XCTAssertEqual(Bundle.main.infoDictionary?["CFBundleVersion"] as? String, "13")
+        XCTAssertEqual(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, "2.1.0")
+        XCTAssertEqual(Bundle.main.infoDictionary?["CFBundleVersion"] as? String, "14")
     }
 }
