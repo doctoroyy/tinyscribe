@@ -2,6 +2,30 @@ import SwiftUI
 import UIKit
 
 struct TranscriptDetailView: View {
+    private enum DetailTab: String, CaseIterable, Identifiable {
+        case polished = "整理稿"
+        case original = "原文"
+        case summary = "摘要"
+
+        var id: String { rawValue }
+    }
+
+    /// Lightweight quick-style preset shown as 1-tap horizontal capsules on the 整理稿 tab
+    /// and inside the 换风格 sheet.
+    fileprivate struct QuickStyleOption: Identifiable, Equatable {
+        enum Kind: Equatable {
+            case builtInMode(CorrectionMode)
+            case builtInPrompt(name: String, instruction: String)
+            case customPrompt(CustomPrompt)
+        }
+
+        let id: String
+        let title: String
+        let subtitle: String
+        let kind: Kind
+        let requiresPro: Bool
+    }
+
     let transcriptStore: TranscriptStore
     @Bindable var modelManager: ModelManager
     let correctionService: TranscriptCorrectionService
@@ -9,57 +33,57 @@ struct TranscriptDetailView: View {
     let promptStore: CustomPromptStore
     @Bindable var entitlementManager: EntitlementManager
     let openModelsTab: () -> Void
+    let recordingSession: RecordingSessionController?
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(RecordingSessionController.self) private var envRecordingSession: RecordingSessionController?
 
     @State private var record: TranscriptRecord
     @State private var playback = AudioPlaybackService()
+
+    // Tabs & in-place editing
+    @State private var selectedTab: DetailTab
+    @State private var userManuallySelectedTab = false
     @State private var isEditing = false
+    @State private var editingDraft = ""
+    @State private var isRenamingTitle = false
+    @State private var titleDraft = ""
+
+    // Feedback & sheets
     @State private var copiedToast = false
-    @State private var exportItemURL: URL?
+    @State private var shareItems: [Any] = []
     @State private var showShareSheet = false
     @State private var showExportSheet = false
-    @State private var showAISheet = false
+    @State private var showStyleSheet = false
     @State private var showCompareSheet = false
     @State private var showOrganizationSheet = false
     @State private var showDeleteConfirm = false
-    @State private var isSummaryExpanded = true
-    @State private var showingCorrectedBody: Bool
-
-    @State private var selectedMode: CorrectionMode
-    @State private var selectedCustomPromptID: UUID?
-    @State private var correctionTask: Task<Void, Never>?
-    /// 本页已删除该记录后，不再允许任何保存把它写回。
-    @State private var isDeleted = false
-    @State private var summaryTask: Task<Void, Never>?
-    @State private var correctionError: String?
-    @State private var showNeedModelAlert = false
     @State private var showToolsSheet = false
     @State private var showPaywall = false
     @State private var paywallFeature: ProFeature?
+    @State private var showNeedModelAlert = false
+
+    // AI / Diarization tasks & 1.5.1 deletion guard
+    @State private var selectedMode: CorrectionMode
+    @State private var selectedCustomPromptID: UUID?
+    @State private var correctionTask: Task<Void, Never>?
+    @State private var summaryTask: Task<Void, Never>?
     @State private var diarizationTask: Task<Void, Never>?
     @State private var isDiarizing = false
+    @State private var correctionError: String?
+    @State private var skippedBackgroundCorrection = false
+    /// 本页已删除该记录后，不再允许任何保存把它写回。
+    @State private var isDeleted = false
+
+    // Speaker renaming
     @State private var renamingSpeakerID: String?
     @State private var renamingSpeakerName = ""
 
     // Cached, derived presentation data. Rebuilt only when record changes, never on playback ticks.
     @State private var audioAvailable = false
     @State private var speakerColorMap: [String: Color] = [:]
-    @State private var fallbackParagraphs: [String] = []
     @State private var correctedParagraphs: [String] = []
     @State private var originalParagraphs: [String] = []
-
-    private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
-
-    /// Muted, low-saturation 6pt speaker dot palette (04-visual-design-system §2.3).
-    private static let mutedSpeakerDots: [Color] = [
-        Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.851, green: 0.635, blue: 0.580, alpha: 1) : UIColor(red: 0.788, green: 0.545, blue: 0.482, alpha: 1) }),
-        Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.616, green: 0.706, blue: 0.824, alpha: 1) : UIColor(red: 0.498, green: 0.608, blue: 0.749, alpha: 1) }),
-        Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.659, green: 0.749, blue: 0.647, alpha: 1) : UIColor(red: 0.561, green: 0.663, blue: 0.549, alpha: 1) }),
-        Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.804, green: 0.718, blue: 0.541, alpha: 1) : UIColor(red: 0.725, green: 0.627, blue: 0.431, alpha: 1) }),
-        Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.714, green: 0.659, blue: 0.784, alpha: 1) : UIColor(red: 0.627, green: 0.561, blue: 0.710, alpha: 1) }),
-        Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.608, green: 0.749, blue: 0.729, alpha: 1) : UIColor(red: 0.498, green: 0.659, blue: 0.639, alpha: 1) }),
-    ]
 
     init(
         record: TranscriptRecord,
@@ -69,7 +93,8 @@ struct TranscriptDetailView: View {
         vocabularyStore: CustomVocabularyStore,
         promptStore: CustomPromptStore,
         entitlementManager: EntitlementManager,
-        openModelsTab: @escaping () -> Void
+        openModelsTab: @escaping () -> Void,
+        recordingSession: RecordingSessionController? = nil
     ) {
         self.transcriptStore = transcriptStore
         self.modelManager = modelManager
@@ -78,49 +103,163 @@ struct TranscriptDetailView: View {
         self.promptStore = promptStore
         self.entitlementManager = entitlementManager
         self.openModelsTab = openModelsTab
+        self.recordingSession = recordingSession
         self._record = State(initialValue: record)
-        self._showingCorrectedBody = State(initialValue: record.hasCorrection && record.segments.isEmpty)
+        // P0 #2: 只要已有整理稿，打开详情页默认直接停在「整理稿」；否则默认停在「原文」。
+        self._selectedTab = State(initialValue: record.hasCorrection ? .polished : .original)
         self._selectedMode = State(initialValue: record.correctionMode ?? modelManager.defaultCorrectionMode)
         self._selectedCustomPromptID = State(initialValue: modelManager.selectedCustomPromptID)
         self._audioAvailable = State(initialValue: transcriptStore.audioURL(for: record) != nil)
     }
 
-    private var activeCustomPrompt: CustomPrompt? {
-        guard entitlementManager.isPro, let id = selectedCustomPromptID else { return nil }
-        return promptStore.prompt(id: id)
-    }
+    // MARK: - Derived Helpers
 
-    private var activeStyleLabel: String {
-        activeCustomPrompt?.name ?? selectedMode.titleZH
+    private var activeRecordingSession: RecordingSessionController? {
+        recordingSession ?? envRecordingSession
     }
 
     private var hasAudio: Bool {
         audioAvailable
     }
 
-    private var copyableBodyText: String {
-        if let corrected = record.correctedText, !corrected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return corrected
-        }
-        if !record.speakers.isEmpty {
-            return record.speakerTranscript
-        }
-        return record.fullText
+    private var isAIBusy: Bool {
+        correctionService.isCorrecting || correctionService.isSummarizing
     }
 
-    private var headerMetadataLine: String {
+    private var showAIStatusStrip: Bool {
+        isAIBusy && !skippedBackgroundCorrection
+    }
+
+    private var hasSourceText: Bool {
+        !record.fullText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Text copied or shared when tapping the primary 「复制」/「分享」 buttons on the current tab.
+    private var currentTabCopyText: String {
+        switch selectedTab {
+        case .polished:
+            if let corrected = record.correctedText?.trimmingCharacters(in: .whitespacesAndNewlines), !corrected.isEmpty {
+                return corrected
+            }
+            return record.fullText
+        case .original:
+            if !record.speakers.isEmpty {
+                return record.speakerTranscript
+            }
+            return record.fullText
+        case .summary:
+            if let summary = record.summaryText?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                return summary
+            }
+            if let corrected = record.correctedText?.trimmingCharacters(in: .whitespacesAndNewlines), !corrected.isEmpty {
+                return corrected
+            }
+            return record.fullText
+        }
+    }
+
+    private var compactMetadataText: String {
         var parts: [String] = [
             record.createdAt.formatted(date: .abbreviated, time: .shortened),
             TranscriptExporter.formatClock(record.duration),
-            ModelCatalog.languageLabel(for: record.languageCode),
         ]
-        if let folderName = transcriptStore.folder(id: record.folderID)?.name, !folderName.isEmpty {
-            parts.append(folderName)
-        }
-        if !record.tags.isEmpty {
-            parts.append(record.tags.prefix(3).map { "#\($0)" }.joined(separator: " "))
+        if !record.speakers.isEmpty {
+            parts.append("\(record.speakers.count) 位说话人")
         }
         return parts.joined(separator: " · ")
+    }
+
+    private var quickStyleOptions: [QuickStyleOption] {
+        var options: [QuickStyleOption] = [
+            QuickStyleOption(
+                id: "mode.cleanSpeech",
+                title: "清爽口语",
+                subtitle: CorrectionMode.cleanSpeech.subtitleZH,
+                kind: .builtInMode(.cleanSpeech),
+                requiresPro: false
+            ),
+            QuickStyleOption(
+                id: "preset.wechat",
+                title: "微信消息",
+                subtitle: "去掉口癖与赘述，整理为自然简洁、适合直接发送的聊天文字",
+                kind: .builtInPrompt(
+                    name: "微信消息",
+                    instruction: "将语音转写整理为自然、简洁、适合直接发微信聊天的口语消息。修正错别字与标点，去除口癖、重复与废话，保留说话人原意与亲切口吻，不分过多层级标题，严禁编造原文未提及的信息。"
+                ),
+                requiresPro: false
+            ),
+            QuickStyleOption(
+                id: "mode.polished",
+                title: "书面整理",
+                subtitle: CorrectionMode.polished.subtitleZH,
+                kind: .builtInMode(.polished),
+                requiresPro: false
+            ),
+            QuickStyleOption(
+                id: "mode.lightFix",
+                title: "轻量纠错",
+                subtitle: CorrectionMode.lightFix.subtitleZH,
+                kind: .builtInMode(.lightFix),
+                requiresPro: false
+            ),
+        ]
+
+        let meetingTemplate = promptStore.prompts.first { $0.name == "会议纪要" }
+        options.append(
+            QuickStyleOption(
+                id: "preset.meeting",
+                title: "会议纪要",
+                subtitle: "提炼核心议题、关键结论与下一步行动项",
+                kind: .builtInPrompt(
+                    name: "会议纪要",
+                    instruction: meetingTemplate?.instruction
+                        ?? "将语音转写整理为结构清晰的会议纪要，包含：核心议题、关键结论与下一步行动项；修正错别字并去除口语废话，严禁编造原文未提及的信息。"
+                ),
+                requiresPro: false
+            )
+        )
+
+        let todoTemplate = promptStore.prompts.first { $0.name.contains("待办") }
+        options.append(
+            QuickStyleOption(
+                id: "preset.todo",
+                title: "待办清单",
+                subtitle: "提取明确行动项、责任人与时间节点",
+                kind: .builtInPrompt(
+                    name: "待办清单",
+                    instruction: todoTemplate?.instruction
+                        ?? "从语音转写中提取所有待办事项、责任人（如有）与时间节点，按清晰的行动清单格式输出，去除无关闲聊，严禁虚构内容。"
+                ),
+                requiresPro: false
+            )
+        )
+
+        // Append user-created custom prompts
+        for prompt in promptStore.prompts where prompt.name != "会议纪要" && !prompt.name.contains("待办") {
+            options.append(
+                QuickStyleOption(
+                    id: "custom.\(prompt.id.uuidString)",
+                    title: prompt.name,
+                    subtitle: "自定义风格提示词",
+                    kind: .customPrompt(prompt),
+                    requiresPro: !prompt.isBuiltInTemplate
+                )
+            )
+        }
+        return options
+    }
+
+    private func isActiveStyle(_ option: QuickStyleOption) -> Bool {
+        guard record.hasCorrection else { return false }
+        let label = record.correctionStyleLabel
+        switch option.kind {
+        case .builtInMode(let mode):
+            return record.customPromptName == nil && record.correctionMode == mode
+        case .builtInPrompt(let name, _):
+            return label == name || (name == "待办清单" && label == "待办提炼")
+        case .customPrompt(let prompt):
+            return label == prompt.name
+        }
     }
 
     /// Recomputes cached derived data from the current record (speaker colors, paragraph splits, timeline).
@@ -129,12 +268,11 @@ struct TranscriptDetailView: View {
         var order = 0
         for segment in record.segments {
             guard let id = segment.speakerID, colors[id] == nil else { continue }
-            colors[id] = Self.mutedSpeakerDots[order % Self.mutedSpeakerDots.count]
+            colors[id] = TSTheme.speakerDot(at: order)
             order += 1
         }
         speakerColorMap = colors
         playback.setSegments(record.segments)
-        fallbackParagraphs = TranscriptParagraphSplitter.split(record.correctedText ?? record.fullText)
         correctedParagraphs = TranscriptParagraphSplitter.split(record.correctedText ?? "")
         originalParagraphs = TranscriptParagraphSplitter.split(record.fullText)
     }
@@ -142,121 +280,40 @@ struct TranscriptDetailView: View {
     /// Syncs background updates (e.g. post-recording auto AI correction) from TranscriptStore
     /// without clobbering in-progress manual edits.
     private func syncFromStoreIfNeeded(_ records: [TranscriptRecord]) {
-        guard !isEditing else { return }
+        guard !isEditing, !isDeleted else { return }
         guard let latest = records.first(where: { $0.id == record.id }) else { return }
         let hasMeaningfulUpdate = latest.updatedAt > record.updatedAt
             || latest.correctedText != record.correctedText
             || latest.summaryText != record.summaryText
+            || latest.title != record.title
+            || latest.isPinned != record.isPinned
         guard hasMeaningfulUpdate else { return }
 
         let gainedCorrection = !record.hasCorrection && latest.hasCorrection
         record = latest
-        if gainedCorrection && !playback.isPlaying {
-            showingCorrectedBody = true
+        if gainedCorrection && !playback.isPlaying && !userManuallySelectedTab && !skippedBackgroundCorrection {
+            selectedTab = .polished
         }
     }
 
+    // MARK: - Body
+
     var body: some View {
-        Group {
-            if isEditing {
-                editForm
-            } else {
-                readingBody
-            }
+        VStack(spacing: 0) {
+            compactHeader
+            tabScrollContent
         }
+        .background(TSTheme.readingCanvas.ignoresSafeArea())
         .preference(key: TSHideDockPreferenceKey.self, value: true)
-        .navigationTitle(isEditing ? "编辑记录" : "")
+        .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    if isEditing {
-                        record.updatedAt = Date()
-                        if !isDeleted {
-                            transcriptStore.saveIfPresent(record)
-                        }
-                    }
-                    isEditing.toggle()
-                } label: {
-                    Text(isEditing ? "完成" : "编辑")
-                        .fontWeight(.medium)
-                }
-
-                if !isEditing {
-                    Menu {
-                        Button {
-                            showOrganizationSheet = true
-                        } label: {
-                            Label("归档与标签", systemImage: "folder")
-                        }
-
-                        Button {
-                            showCompareSheet = true
-                        } label: {
-                            Label("查看原文对比", systemImage: "doc.on.doc")
-                        }
-
-                        Button {
-                            transcriptStore.togglePin(record)
-                            record.isPinned.toggle()
-                            TSHaptics.impact(.light)
-                        } label: {
-                            Label(record.isPinned ? "取消置顶" : "置顶记录", systemImage: record.isPinned ? "pin.slash" : "pin")
-                        }
-
-                        Button {
-                            showToolsSheet = true
-                        } label: {
-                            Label("自定义词库与提示词", systemImage: "slider.horizontal.3")
-                        }
-
-                        Divider()
-
-                        Button(role: .destructive) {
-                            showDeleteConfirm = true
-                        } label: {
-                            Label("删除记录", systemImage: "trash")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                    }
-                    .accessibilityLabel("更多操作")
-                }
+            ToolbarItem(placement: .topBarTrailing) {
+                moreActionsMenu
             }
-
-            if !isEditing {
-                ToolbarItemGroup(placement: .bottomBar) {
-                    Button {
-                        TSHaptics.impact(.light)
-                        UIPasteboard.general.string = copyableBodyText
-                        flashCopied()
-                    } label: {
-                        Label("复制", systemImage: "doc.on.doc")
-                    }
-                    .accessibilityLabel("复制正文")
-
-                    Spacer()
-
-                    Button {
-                        TSHaptics.impact(.light)
-                        showAISheet = true
-                    } label: {
-                        Label("AI", systemImage: "sparkles")
-                            .foregroundStyle(TSTheme.aiIndigo)
-                    }
-                    .accessibilityLabel("AI 整理与分析")
-
-                    Spacer()
-
-                    Button {
-                        TSHaptics.impact(.light)
-                        showExportSheet = true
-                    } label: {
-                        Label("分享", systemImage: "square.and.arrow.up")
-                    }
-                    .accessibilityLabel("导出与分享")
-                }
-            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            bottomDockedBar
         }
         .overlay(alignment: .top) {
             if copiedToast {
@@ -265,47 +322,30 @@ struct TranscriptDetailView: View {
                     .foregroundStyle(TSTheme.surface)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
-                    .background(TSTheme.inkPrimary.opacity(0.90), in: Capsule())
-                    .padding(.top, 10)
+                    .background(TSTheme.inkPrimary.opacity(0.92), in: Capsule())
+                    .padding(.top, 8)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .sheet(isPresented: $showAISheet) {
-            AIActionsSheet(
-                record: record,
-                hasAudio: hasAudio,
+        .sheet(isPresented: $showStyleSheet) {
+            StylePickerSheet(
+                options: quickStyleOptions,
+                currentStyleLabel: record.correctionStyleLabel,
                 isPro: entitlementManager.isPro,
                 remainingFreeCorrections: entitlementManager.remainingFreeCorrectionsToday,
                 dailyFreeLimit: entitlementManager.quotaTracker.dailyLimit,
-                customPrompts: promptStore.prompts,
-                selectedMode: $selectedMode,
-                selectedCustomPromptID: $selectedCustomPromptID,
-                isCorrecting: correctionService.isCorrecting,
-                isSummarizing: correctionService.isSummarizing,
-                isDiarizing: isDiarizing,
-                onRunCorrection: {
-                    showAISheet = false
-                    startCorrection()
+                isBusy: isAIBusy,
+                hasText: hasSourceText,
+                onSelectOption: { option in
+                    showStyleSheet = false
+                    runQuickStyle(option)
                 },
-                onRunSummary: {
-                    showAISheet = false
-                    startSummary()
-                },
-                onRunDiarization: {
-                    showAISheet = false
-                    startDiarization()
-                },
-                onClearSpeakers: {
-                    record.clearSpeakers()
-                    transcriptStore.saveIfPresent(record)
-                },
-                onRenameSpeaker: { id, currentName in
-                    showAISheet = false
-                    renamingSpeakerID = id
-                    renamingSpeakerName = currentName
+                onOpenCustomPrompts: {
+                    showStyleSheet = false
+                    showToolsSheet = true
                 },
                 onRequestPro: { feature in
-                    showAISheet = false
+                    showStyleSheet = false
                     paywallFeature = feature
                     showPaywall = true
                 }
@@ -354,8 +394,8 @@ struct TranscriptDetailView: View {
             .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showShareSheet) {
-            if let url = exportItemURL {
-                ActivityShareSheet(items: [url])
+            if !shareItems.isEmpty {
+                ActivityShareSheet(items: shareItems)
             }
         }
         .sheet(isPresented: $showToolsSheet) {
@@ -377,20 +417,25 @@ struct TranscriptDetailView: View {
         }
         .confirmationDialog("确定删除这条记录？", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
             Button("删除记录", role: .destructive) {
-                playback.stop()
-                transcriptStore.delete(record)
-                isDeleted = true
-                dismiss()
+                deleteCurrentRecord()
             }
             Button("取消", role: .cancel) {}
         } message: {
             Text("删除后将同时移除本地音频与转写文本，且无法恢复。")
         }
+        .alert("重命名标题", isPresented: $isRenamingTitle) {
+            TextField("输入标题", text: $titleDraft)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                commitTitleRename()
+            }
+        }
         .alert("重命名说话人", isPresented: Binding(get: { renamingSpeakerID != nil }, set: { if !$0 { renamingSpeakerID = nil } })) {
             TextField("说话人名称", text: $renamingSpeakerName)
             Button("取消", role: .cancel) { renamingSpeakerID = nil }
             Button("保存") {
-                if let id = renamingSpeakerID, record.renameSpeaker(id: id, to: renamingSpeakerName) {
+                if let id = renamingSpeakerID, !isDeleted, record.renameSpeaker(id: id, to: renamingSpeakerName) {
+                    record.updatedAt = Date()
                     transcriptStore.saveIfPresent(record)
                 }
                 renamingSpeakerID = nil
@@ -398,11 +443,11 @@ struct TranscriptDetailView: View {
         } message: {
             Text("整篇转录中该说话人的所有分段都会同步更新。")
         }
-        .alert("尚未下载本地大模型", isPresented: $showNeedModelAlert) {
-            Button("去下载") { openModelsTab() }
+        .alert("尚未准备离线整理模型", isPresented: $showNeedModelAlert) {
+            Button("去准备") { openModelsTab() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("请先在「设置 → 离线模型与存储」下载端侧本地大模型（推荐 Qwen2.5 1.5B），即可离线执行 AI 纠错与摘要。")
+            Text("请先在设置中下载离线整理模型，即可完全在本地完成 AI 整理与摘要。")
         }
         .alert("AI 处理失败", isPresented: Binding(get: { correctionError != nil }, set: { if !$0 { correctionError = nil } })) {
             Button("确定", role: .cancel) {}
@@ -425,315 +470,392 @@ struct TranscriptDetailView: View {
             audioAvailable = transcriptStore.audioURL(for: record) != nil
             rebuildDerivedData()
         }
+        .onChange(of: isAIBusy) { _, busy in
+            if !busy {
+                skippedBackgroundCorrection = false
+            }
+        }
+        .onChange(of: selectedTab) { _, _ in
+            if isEditing {
+                commitInlineEdit()
+            }
+        }
         .onDisappear {
-            correctionTask?.cancel()
-            summaryTask?.cancel()
+            if isEditing {
+                commitInlineEdit()
+            }
+            if isDeleted {
+                correctionTask?.cancel()
+                summaryTask?.cancel()
+            }
             diarizationTask?.cancel()
             isDiarizing = false
             playback.stop()
         }
     }
 
-    // MARK: - Editorial Reading Layout
+    // MARK: - Top Compact Header (Gives 70%+ First Screen Back to Reading)
 
-    private var readingBody: some View {
-        VStack(spacing: 0) {
-            if hasAudio {
-                AudioPlayerHeaderView(
-                    playback: playback,
-                    audioURL: transcriptStore.audioURL(for: record),
-                    fallbackDuration: record.duration,
-                    rates: rates
-                )
-                Divider()
+    private var compactHeader: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // 1. Single-line tappable compact title (18pt Semibold)
+            Button {
+                TSHaptics.impact(.light)
+                titleDraft = record.title
+                isRenamingTitle = true
+            } label: {
+                HStack(spacing: 6) {
+                    Text(record.title.isEmpty ? "未命名记录" : record.title)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(TSTheme.inkPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Image(systemName: "pencil")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(TSTheme.inkTertiary)
+
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("重命名标题 \(record.title)")
 
-            if correctionService.isCorrecting || correctionService.isSummarizing {
-                AIStreamingProgressBox(
-                    correctionService: correctionService,
-                    showCancelButton: true,
-                    onCancel: {
-                        correctionTask?.cancel()
-                        summaryTask?.cancel()
-                    }
-                )
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-                .background(TSTheme.canvas)
-                Divider()
-            } else if isDiarizing {
-                HStack(spacing: 10) {
-                    ProgressView().controlSize(.small)
-                    Text("正在本机区分说话人…")
-                        .font(.footnote)
+            // 2. Single-line compact metadata + optional restrained AI style tag
+            HStack(spacing: 8) {
+                Text(compactMetadataText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(TSTheme.inkTertiary)
+                    .lineLimit(1)
+
+                if record.hasCorrection, let styleLabel = record.correctionStyleLabel {
+                    Text(styleLabel)
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(TSTheme.inkSecondary)
-                    Spacer()
-                    Button("取消", role: .destructive) {
-                        diarizationTask?.cancel()
-                        isDiarizing = false
-                    }
-                    .font(.footnote.weight(.medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(TSTheme.fill, in: Capsule())
+                        .lineLimit(1)
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 10)
-                .background(TSTheme.canvas)
-                Divider()
+
+                Spacer(minLength: 0)
             }
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    articleHeader
-                        .padding(.top, 20)
-                        .padding(.bottom, 16)
-
-                    if record.hasSummary {
-                        collapsibleSummaryBlock
-                            .padding(.bottom, 20)
-                    }
-
-                    if record.hasCorrection {
-                        correctionStatusStrip
-                            .padding(.bottom, 14)
-                    }
-
-                    transcriptStream
-                        .padding(.bottom, 40)
+            // 3. Native 3-segment control: 整理稿 · 原文 · 摘要
+            Picker("查看模式", selection: Binding(
+                get: { selectedTab },
+                set: { newTab in
+                    userManuallySelectedTab = true
+                    selectedTab = newTab
                 }
-                .padding(.horizontal, 20)
+            )) {
+                ForEach(DetailTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.top, 2)
+
+            // 4. P0 #5 & #6: 36pt restrained background AI status strip with real working 「跳过」
+            if showAIStatusStrip {
+                BackgroundAIStatusStrip(
+                    correctionService: correctionService,
+                    onSkip: { skipOngoingAI() }
+                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .background(TSTheme.surface.ignoresSafeArea())
+        .padding(.horizontal, TSTheme.pageMargin)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
+        .background(TSTheme.readingCanvas)
+        .animation(.easeInOut(duration: 0.2), value: showAIStatusStrip)
     }
 
-    // MARK: - Article Header
+    // MARK: - Top-Right Low-Frequency Overflow Menu
 
-    private var articleHeader: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(record.title)
-                .font(.system(size: 26, weight: .bold))
-                .foregroundStyle(TSTheme.inkPrimary)
-                .lineSpacing(2)
-                .textSelection(.enabled)
+    private var moreActionsMenu: some View {
+        Menu {
+            Button {
+                titleDraft = record.title
+                isRenamingTitle = true
+            } label: {
+                Label("重命名标题", systemImage: "pencil")
+            }
+
+            if hasAudio && !record.segments.isEmpty {
+                Button {
+                    startDiarization()
+                } label: {
+                    Label(
+                        isDiarizing ? "正在识别说话人…" : (record.speakers.isEmpty ? "识别说话人" : "重新识别说话人"),
+                        systemImage: "person.2.wave.2"
+                    )
+                }
+                .disabled(isDiarizing || isAIBusy)
+            }
+
+            if !record.speakers.isEmpty {
+                Menu {
+                    ForEach(record.speakers) { speaker in
+                        Button {
+                            renamingSpeakerID = speaker.id
+                            renamingSpeakerName = speaker.label
+                        } label: {
+                            Label("\(speaker.label)（\(speaker.segmentCount) 段）", systemImage: "person")
+                        }
+                    }
+                    Divider()
+                    Button(role: .destructive) {
+                        guard !isDeleted else { return }
+                        record.clearSpeakers()
+                        record.updatedAt = Date()
+                        transcriptStore.saveIfPresent(record)
+                    } label: {
+                        Label("清除说话人标记", systemImage: "person.slash")
+                    }
+                } label: {
+                    Label("重命名说话人", systemImage: "person.text.rectangle")
+                }
+            }
 
             Button {
                 showOrganizationSheet = true
             } label: {
-                Text(headerMetadataLine)
-                    .font(.system(size: 13).monospacedDigit())
-                    .foregroundStyle(TSTheme.inkTertiary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                Label("移至文件夹与标签", systemImage: "folder")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("归档与标签信息：\(headerMetadataLine)")
 
-            let trimmedNotes = record.notes.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedNotes.isEmpty {
-                HStack(alignment: .top, spacing: 10) {
-                    RoundedRectangle(cornerRadius: 1, style: .continuous)
-                        .fill(TSTheme.border)
-                        .frame(width: 2)
-                    Text(trimmedNotes)
-                        .font(.system(size: 14))
-                        .foregroundStyle(TSTheme.inkSecondary)
-                        .lineSpacing(4)
+            Button {
+                guard !isDeleted else { return }
+                transcriptStore.togglePin(record)
+                record.isPinned.toggle()
+                TSHaptics.impact(.light)
+            } label: {
+                Label(record.isPinned ? "取消置顶" : "置顶记录", systemImage: record.isPinned ? "pin.slash" : "pin")
+            }
+
+            Button {
+                showExportSheet = true
+            } label: {
+                Label("导出 PDF / DOCX / SRT…", systemImage: "doc.badge.arrow.up")
+            }
+
+            if record.hasCorrection {
+                Button {
+                    showCompareSheet = true
+                } label: {
+                    Label("对比原文", systemImage: "doc.on.doc")
+                }
+            }
+
+            Button {
+                showToolsSheet = true
+            } label: {
+                Label("自定义词库与提示词", systemImage: "slider.horizontal.3")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                showDeleteConfirm = true
+            } label: {
+                Label("删除记录", systemImage: "trash")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 17))
+                .foregroundStyle(TSTheme.inkSecondary)
+        }
+        .accessibilityLabel("更多操作")
+    }
+
+    // MARK: - Bottom Docked Mini Waveform Player + 4 Primary Labeled Actions
+
+    private var bottomDockedBar: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(TSTheme.separator.opacity(0.75))
+                .frame(height: 0.5)
+
+            if hasAudio && !isEditing {
+                MiniAudioWaveformPlayerBar(
+                    playback: playback,
+                    audioURL: transcriptStore.audioURL(for: record),
+                    fallbackDuration: record.duration
+                )
+
+                Rectangle()
+                    .fill(TSTheme.separator.opacity(0.45))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 16)
+            }
+
+            DetailActionToolbar(
+                isEditing: isEditing,
+                justCopied: copiedToast,
+                isAIBusy: isAIBusy,
+                onCopy: { copyCurrentTab() },
+                onChangeStyle: { showStyleSheet = true },
+                onToggleEdit: { toggleInlineEdit() },
+                onShare: { shareCurrentTab() }
+            )
+        }
+        .background(TSTheme.surface)
+        .tsFloatingShadow()
+    }
+
+    // MARK: - Tab Reading Content
+
+    private var tabScrollContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if isEditing {
+                    inlineEditorView
+                } else {
+                    switch selectedTab {
+                    case .polished:
+                        polishedTabContent
+                    case .original:
+                        originalTabContent
+                    case .summary:
+                        summaryTabContent
+                    }
+                }
+            }
+            .padding(.horizontal, TSTheme.pageMargin)
+            .padding(.top, 8)
+            .padding(.bottom, 28)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    // MARK: - Tab 1: 整理稿
+
+    @ViewBuilder
+    private var polishedTabContent: some View {
+        if record.hasCorrection {
+            // 1-tap horizontal quick-style capsules
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(quickStyleOptions) { option in
+                        let active = isActiveStyle(option)
+                        Button {
+                            TSHaptics.impact(.light)
+                            runQuickStyle(option)
+                        } label: {
+                            Text(option.title)
+                                .font(.system(size: 13, weight: active ? .semibold : .medium))
+                                .foregroundStyle(active ? .white : TSTheme.inkSecondary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(
+                                    active ? TSTheme.record : TSTheme.fill,
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isAIBusy || !hasSourceText)
+                        .opacity((isAIBusy || !hasSourceText) ? 0.5 : 1)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
+            // Book-level reading typography (16.5pt, 7pt line spacing, selectable)
+            LazyVStack(alignment: .leading, spacing: 14) {
+                ForEach(Array(correctedParagraphs.enumerated()), id: \.offset) { _, paragraph in
+                    Text(paragraph)
+                        .font(.system(size: 16.5))
+                        .foregroundStyle(TSTheme.inkPrimary)
+                        .lineSpacing(7)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.top, 6)
             }
-        }
-    }
-
-    // MARK: - Collapsible AI Summary & Persistent Action Items
-
-    private var collapsibleSummaryBlock: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isSummaryExpanded.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Text("摘要与待办")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(TSTheme.inkPrimary)
-                        Image(systemName: isSummaryExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(TSTheme.inkTertiary)
-                    }
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                if let summary = record.summaryText, !summary.isEmpty {
-                    Button {
-                        TSHaptics.impact(.light)
-                        UIPasteboard.general.string = summary
-                        flashCopied()
-                    } label: {
-                        Text("复制摘要")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(TSTheme.inkSecondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            if isSummaryExpanded, let summary = record.summaryText, !summary.isEmpty {
-                let lines = summary
-                    .components(separatedBy: .newlines)
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty }
-
-                VStack(alignment: .leading, spacing: 9) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { _, trimmed in
-                        let isActionBullet = trimmed.hasPrefix("- ")
-                            || trimmed.hasPrefix("• ")
-                            || trimmed.hasPrefix("* ")
-                            || trimmed.hasPrefix("[ ]")
-                            || trimmed.hasPrefix("- [ ]")
-                        if isActionBullet {
-                            let cleanLine = cleanSummaryBullet(trimmed)
-                            let isDone = record.completedActionItems.contains(cleanLine)
-                            Button {
-                                TSHaptics.impact(.light)
-                                toggleActionItem(cleanLine)
-                            } label: {
-                                HStack(alignment: .top, spacing: 9) {
-                                    Image(systemName: isDone ? "checkmark.circle.fill" : "circle")
-                                        .font(.system(size: 15))
-                                        .foregroundStyle(isDone ? TSTheme.aiIndigo : TSTheme.inkTertiary)
-                                        .padding(.top, 2)
-                                    Text(cleanLine)
-                                        .font(.system(size: 15))
-                                        .strikethrough(isDone)
-                                        .foregroundStyle(isDone ? TSTheme.inkTertiary : TSTheme.inkPrimary)
-                                        .lineSpacing(4)
-                                        .multilineTextAlignment(.leading)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            Text(trimmed)
-                                .font(.system(size: 15))
-                                .foregroundStyle(TSTheme.inkPrimary)
-                                .lineSpacing(4)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                }
-
-                if let modelName = record.summaryModelName {
-                    Text(summaryFootnote(modelName: modelName))
-                        .font(.system(size: 12))
-                        .foregroundStyle(TSTheme.inkTertiary)
-                        .padding(.top, 2)
-                }
-            }
-        }
-        .padding(16)
-        .background(TSTheme.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(TSTheme.border, lineWidth: 0.7)
-        )
-    }
-
-    private func cleanSummaryBullet(_ raw: String) -> String {
-        var text = raw
-        for prefix in ["- [ ] ", "[ ] ", "- ", "• ", "* "] {
-            if text.hasPrefix(prefix) {
-                text = String(text.dropFirst(prefix.count))
-                break
-            }
-        }
-        return text.trimmingCharacters(in: .whitespaces)
-    }
-
-    private func toggleActionItem(_ item: String) {
-        if record.completedActionItems.contains(item) {
-            record.completedActionItems.remove(item)
-        } else {
-            record.completedActionItems.insert(item)
-        }
-        record.updatedAt = Date()
-        transcriptStore.saveIfPresent(record)
-    }
-
-    private func summaryFootnote(modelName: String) -> String {
-        if let sec = record.summaryLatencySeconds {
-            return "由 \(modelName) 本地生成 · \(String(format: "%.1fs", sec))"
-        }
-        return "由 \(modelName) 本地生成"
-    }
-
-    // MARK: - Subtle AI Correction Strip
-
-    private var correctionStatusStrip: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                Text("已 AI 修正（\(record.correctionStyleLabel ?? "已整理")）")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(TSTheme.aiIndigo)
-
-                Spacer()
-
-                if !record.segments.isEmpty {
-                    Button(showingCorrectedBody ? "看时间轴" : "看修正稿") {
-                        TSHaptics.impact(.light)
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            showingCorrectedBody.toggle()
-                        }
-                    }
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(TSTheme.inkSecondary)
-                    .buttonStyle(.plain)
-                }
-
-                Button("对比") {
-                    showCompareSheet = true
-                }
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(TSTheme.aiIndigo)
-                .buttonStyle(.plain)
-            }
+            .padding(.top, 4)
 
             if let notices = record.correctionGuardNotices, !notices.isEmpty {
                 Text("防改写护栏：\(notices.joined(separator: "；"))")
                     .font(.system(size: 12))
                     .foregroundStyle(TSTheme.inkTertiary)
-                    .lineSpacing(2)
+                    .lineSpacing(3)
+                    .padding(.top, 6)
             }
-        }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 12)
-        .background(TSTheme.aiIndigo.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-
-    // MARK: - Continuous Book-Style Transcript Stream
-
-    @ViewBuilder
-    private var transcriptStream: some View {
-        if showingCorrectedBody && !correctedParagraphs.isEmpty {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                ForEach(Array(correctedParagraphs.enumerated()), id: \.offset) { _, paragraph in
-                    Text(paragraph)
-                        .font(.system(size: 16))
+        } else {
+            // Warm, calm 1-tap empty state to generate 整理稿
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("一键整理成可直接发送的文字")
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(TSTheme.inkPrimary)
-                        .lineSpacing(6)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Text("自动去除口语废话、补全标点与分段，或按你的常用风格直接重写。")
+                        .font(.system(size: 14))
+                        .foregroundStyle(TSTheme.inkSecondary)
+                        .lineSpacing(4)
+                }
+
+                Button {
+                    TSHaptics.impact(.medium)
+                    if let first = quickStyleOptions.first {
+                        runQuickStyle(first)
+                    } else {
+                        startCorrection(mode: .cleanSpeech, customPrompt: nil)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text(isAIBusy ? "正在整理中…" : "立即 AI 整理")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .background(TSTheme.record, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isAIBusy || !hasSourceText)
+                .opacity((isAIBusy || !hasSourceText) ? 0.55 : 1)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(quickStyleOptions.prefix(5)) { option in
+                            Button {
+                                TSHaptics.impact(.light)
+                                runQuickStyle(option)
+                            } label: {
+                                Text(option.title)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(TSTheme.inkSecondary)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(TSTheme.fill, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isAIBusy || !hasSourceText)
+                        }
+                    }
                 }
             }
-        } else if !record.segments.isEmpty {
+            .padding(18)
+            .background(TSTheme.surface, in: RoundedRectangle(cornerRadius: TSTheme.radiusMedium, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: TSTheme.radiusMedium, style: .continuous)
+                    .strokeBorder(TSTheme.separator.opacity(0.6), lineWidth: 0.5)
+            )
+            .padding(.top, 8)
+        }
+    }
+
+    // MARK: - Tab 2: 原文 (LazyVStack + Equatable rows, tap any sentence to play)
+
+    @ViewBuilder
+    private var originalTabContent: some View {
+        if !record.segments.isEmpty {
             let activeID = playback.activeSegmentID
             LazyVStack(alignment: .leading, spacing: 2) {
-                ForEach(Array(record.segments.enumerated()), id: \.element.id) { index, segment in
+                ForEach(record.segments) { segment in
                     let color = segment.speakerID.flatMap { speakerColorMap[$0] } ?? TSTheme.inkTertiary
                     TranscriptSegmentRow(
                         segment: segment,
@@ -751,13 +873,14 @@ struct TranscriptDetailView: View {
                     .equatable()
                 }
             }
-        } else if !fallbackParagraphs.isEmpty {
+            .padding(.horizontal, -10)
+        } else if !originalParagraphs.isEmpty {
             LazyVStack(alignment: .leading, spacing: 14) {
-                ForEach(Array(fallbackParagraphs.enumerated()), id: \.offset) { _, paragraph in
+                ForEach(Array(originalParagraphs.enumerated()), id: \.offset) { _, paragraph in
                     Text(paragraph)
-                        .font(.system(size: 16))
+                        .font(.system(size: 16.5))
                         .foregroundStyle(TSTheme.inkPrimary)
-                        .lineSpacing(6)
+                        .lineSpacing(7)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -770,48 +893,333 @@ struct TranscriptDetailView: View {
         }
     }
 
-    // MARK: - Edit Form
+    // MARK: - Tab 3: 摘要与待办
 
-    private var editForm: some View {
-        Form {
-            Section("标题") {
-                TextField("转录标题", text: $record.title)
-            }
-            if record.hasSummary {
-                Section("AI 摘要与待办") {
-                    TextEditor(text: Binding(
-                        get: { record.summaryText ?? "" },
-                        set: { record.summaryText = $0 }
-                    ))
-                    .frame(minHeight: 140)
+    @ViewBuilder
+    private var summaryTabContent: some View {
+        if let summary = record.summaryText?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            let sections = parseSummarySections(summary)
+
+            VStack(alignment: .leading, spacing: 18) {
+                if !sections.keyPoints.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("核心要点")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(TSTheme.inkSecondary)
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(Array(sections.keyPoints.enumerated()), id: \.offset) { _, point in
+                                HStack(alignment: .top, spacing: 10) {
+                                    Circle()
+                                        .fill(TSTheme.record)
+                                        .frame(width: 5, height: 5)
+                                        .padding(.top, 9)
+                                    Text(point)
+                                        .font(.system(size: 16))
+                                        .foregroundStyle(TSTheme.inkPrimary)
+                                        .lineSpacing(6)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-            if record.hasCorrection {
-                Section("AI 修正版正文") {
-                    TextEditor(text: Binding(
-                        get: { record.correctedText ?? "" },
-                        set: { record.correctedText = $0 }
-                    ))
-                    .frame(minHeight: 200)
+
+                if !sections.actionItems.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("待办清单")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(TSTheme.inkSecondary)
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(Array(sections.actionItems.enumerated()), id: \.offset) { _, item in
+                                let isDone = record.completedActionItems.contains(item)
+                                Button {
+                                    TSHaptics.impact(.light)
+                                    toggleActionItem(item)
+                                } label: {
+                                    HStack(alignment: .top, spacing: 10) {
+                                        Image(systemName: isDone ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 17))
+                                            .foregroundStyle(isDone ? TSTheme.record : TSTheme.inkTertiary)
+                                            .padding(.top, 2)
+                                        Text(item)
+                                            .font(.system(size: 16))
+                                            .strikethrough(isDone)
+                                            .foregroundStyle(isDone ? TSTheme.inkTertiary : TSTheme.inkPrimary)
+                                            .lineSpacing(5)
+                                            .multilineTextAlignment(.leading)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    .padding(.vertical, 2)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
                 }
+
+                if sections.keyPoints.isEmpty && sections.actionItems.isEmpty {
+                    Text(summary)
+                        .font(.system(size: 16))
+                        .foregroundStyle(TSTheme.inkPrimary)
+                        .lineSpacing(6)
+                        .textSelection(.enabled)
+                }
+
+                HStack {
+                    if let modelName = record.summaryModelName {
+                        Text(summaryFootnote(modelName: modelName))
+                            .font(.system(size: 12))
+                            .foregroundStyle(TSTheme.inkTertiary)
+                    }
+                    Spacer()
+                    Button {
+                        TSHaptics.impact(.light)
+                        startSummary()
+                    } label: {
+                        Text("重新生成")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(TSTheme.inkSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isAIBusy || !hasSourceText)
+                }
+                .padding(.top, 4)
             }
-            Section("原始转写正文") {
-                TextEditor(text: $record.fullText)
-                    .frame(minHeight: 200)
+        } else {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("提炼核心要点与可执行待办")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(TSTheme.inkPrimary)
+
+                    Text("基于本条记录在本地生成结构化摘要，待办事项可直接勾选并自动保存。")
+                        .font(.system(size: 14))
+                        .foregroundStyle(TSTheme.inkSecondary)
+                        .lineSpacing(4)
+                }
+
+                Button {
+                    TSHaptics.impact(.medium)
+                    startSummary()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "text.badge.checkmark")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text(correctionService.isSummarizing ? "正在生成摘要…" : "一键生成摘要与待办")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .background(TSTheme.record, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isAIBusy || !hasSourceText)
+                .opacity((isAIBusy || !hasSourceText) ? 0.55 : 1)
             }
-            Section("备注") {
-                TextEditor(text: $record.notes)
-                    .frame(minHeight: 80)
+            .padding(18)
+            .background(TSTheme.surface, in: RoundedRectangle(cornerRadius: TSTheme.radiusMedium, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: TSTheme.radiusMedium, style: .continuous)
+                    .strokeBorder(TSTheme.separator.opacity(0.6), lineWidth: 0.5)
+            )
+            .padding(.top, 8)
+        }
+    }
+
+    // MARK: - In-Place正文 Editor (Replaces Heavy Multi-Field Form)
+
+    private var inlineEditorView: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("正在编辑\(selectedTab.rawValue)")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(TSTheme.inkSecondary)
+
+                Spacer()
+
+                Button("取消") {
+                    isEditing = false
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(TSTheme.inkSecondary)
+
+                Button("保存") {
+                    commitInlineEdit()
+                }
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(TSTheme.record)
+                .padding(.leading, 8)
+            }
+
+            TextEditor(text: $editingDraft)
+                .font(.system(size: 16.5))
+                .foregroundStyle(TSTheme.inkPrimary)
+                .lineSpacing(7)
+                .scrollContentBackground(.hidden)
+                .padding(12)
+                .frame(minHeight: 360)
+                .background(TSTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(TSTheme.separator, lineWidth: 0.6)
+                )
+        }
+    }
+
+    // MARK: - Summary Parsing & Action Items
+
+    private struct ParsedSummary {
+        let keyPoints: [String]
+        let actionItems: [String]
+    }
+
+    private func parseSummarySections(_ summary: String) -> ParsedSummary {
+        var keyPoints: [String] = []
+        var actionItems: [String] = []
+        var inActionSection = false
+
+        let rawLines = summary
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        for line in rawLines {
+            let lower = line.lowercased()
+            if line.hasPrefix("#") || line.hasPrefix("**") {
+                if line.contains("待办") || lower.contains("action") || lower.contains("todo") {
+                    inActionSection = true
+                } else if line.contains("摘要") || line.contains("要点") || lower.contains("summary") {
+                    inActionSection = false
+                }
+                continue
+            }
+
+            let isCheckbox = line.hasPrefix("- [ ]") || line.hasPrefix("- [x]") || line.hasPrefix("- [X]") || line.hasPrefix("[ ]")
+            let isBullet = isCheckbox || line.hasPrefix("- ") || line.hasPrefix("• ") || line.hasPrefix("* ")
+            let cleaned = cleanSummaryBullet(line)
+            guard !cleaned.isEmpty else { continue }
+
+            if isCheckbox || (inActionSection && isBullet) {
+                actionItems.append(cleaned)
+            } else {
+                keyPoints.append(cleaned)
             }
         }
+
+        return ParsedSummary(keyPoints: keyPoints, actionItems: actionItems)
+    }
+
+    private func cleanSummaryBullet(_ raw: String) -> String {
+        var text = raw
+        for prefix in ["- [ ] ", "- [x] ", "- [X] ", "[ ] ", "- ", "• ", "* "] {
+            if text.hasPrefix(prefix) {
+                text = String(text.dropFirst(prefix.count))
+                break
+            }
+        }
+        return text.trimmingCharacters(in: .whitespaces)
+    }
+
+    private func toggleActionItem(_ item: String) {
+        guard !isDeleted else { return }
+        if record.completedActionItems.contains(item) {
+            record.completedActionItems.remove(item)
+        } else {
+            record.completedActionItems.insert(item)
+        }
+        record.updatedAt = Date()
+        transcriptStore.saveIfPresent(record)
+    }
+
+    private func summaryFootnote(modelName: String) -> String {
+        if let sec = record.summaryLatencySeconds {
+            return "由 \(modelName) 本地生成 · \(String(format: "%.1fs", sec))"
+        }
+        return "由 \(modelName) 本地生成"
     }
 
     // MARK: - Actions
 
+    private func copyCurrentTab() {
+        UIPasteboard.general.string = currentTabCopyText
+        flashCopied()
+    }
+
+    private func shareCurrentTab() {
+        let text = currentTabCopyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        shareItems = [text]
+        showShareSheet = true
+    }
+
+    private func toggleInlineEdit() {
+        if isEditing {
+            commitInlineEdit()
+        } else {
+            switch selectedTab {
+            case .polished:
+                editingDraft = record.correctedText ?? record.fullText
+            case .original:
+                editingDraft = record.fullText
+            case .summary:
+                editingDraft = record.summaryText ?? ""
+            }
+            isEditing = true
+        }
+    }
+
+    private func commitInlineEdit() {
+        defer { isEditing = false }
+        guard !isDeleted else { return }
+        let trimmed = editingDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch selectedTab {
+        case .polished:
+            record.correctedText = trimmed.isEmpty ? nil : editingDraft
+        case .original:
+            record.fullText = editingDraft
+        case .summary:
+            record.summaryText = trimmed.isEmpty ? nil : editingDraft
+        }
+        record.updatedAt = Date()
+        transcriptStore.saveIfPresent(record)
+    }
+
+    private func commitTitleRename() {
+        guard !isDeleted else { return }
+        let trimmed = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        record.title = trimmed
+        record.updatedAt = Date()
+        transcriptStore.saveIfPresent(record)
+    }
+
+    private func deleteCurrentRecord() {
+        playback.stop()
+        correctionTask?.cancel()
+        summaryTask?.cancel()
+        diarizationTask?.cancel()
+        activeRecordingSession?.cancelBackgroundCorrection(for: record.id)
+        transcriptStore.delete(record)
+        isDeleted = true
+        dismiss()
+    }
+
+    /// P0 #5 & #6: Truly cancels both detail-local AI tasks AND RecordingSessionController background correction.
+    private func skipOngoingAI() {
+        skippedBackgroundCorrection = true
+        correctionTask?.cancel()
+        summaryTask?.cancel()
+        activeRecordingSession?.cancelBackgroundCorrection(for: record.id)
+    }
+
     private func export(format: ExportFormat) {
         let preferCorrected = record.hasCorrection
         if let url = try? TranscriptExporter.writeTemporaryFile(for: record, format: format, preferCorrected: preferCorrected) {
-            exportItemURL = url
+            shareItems = [url]
             showShareSheet = true
         }
     }
@@ -823,7 +1231,27 @@ struct TranscriptDetailView: View {
         }
     }
 
-    private func startCorrection() {
+    private func runQuickStyle(_ option: QuickStyleOption) {
+        if option.requiresPro && !entitlementManager.isPro {
+            paywallFeature = .customPrompts
+            showPaywall = true
+            return
+        }
+        switch option.kind {
+        case .builtInMode(let mode):
+            selectedMode = mode
+            selectedCustomPromptID = nil
+            startCorrection(mode: mode, customPrompt: nil)
+        case .builtInPrompt(let name, let instruction):
+            let prompt = CustomPrompt(name: name, instruction: instruction, isBuiltInTemplate: true)
+            startCorrection(mode: .polished, customPrompt: prompt)
+        case .customPrompt(let prompt):
+            selectedCustomPromptID = prompt.id
+            startCorrection(mode: .polished, customPrompt: prompt)
+        }
+    }
+
+    private func startCorrection(mode: CorrectionMode, customPrompt: CustomPrompt?) {
         guard let llm = modelManager.activeLLMModel, let llmURL = modelManager.activeLLMModelURL else {
             showNeedModelAlert = true
             return
@@ -834,32 +1262,33 @@ struct TranscriptDetailView: View {
             return
         }
 
+        skippedBackgroundCorrection = false
         correctionTask?.cancel()
-        let mode = selectedMode
-        let custom = activeCustomPrompt
         let vocab = entitlementManager.isPro ? vocabularyStore : nil
+        let targetRecordID = record.id
         correctionTask = Task {
             do {
-                let correctionInput = (custom != nil && !record.speakers.isEmpty) ? record.speakerTranscript : record.fullText
+                let correctionInput = (customPrompt != nil && !record.speakers.isEmpty) ? record.speakerTranscript : record.fullText
                 let result = try await correctionService.correct(
                     text: correctionInput,
                     mode: mode,
                     model: llm,
                     modelURL: llmURL,
-                    customPrompt: custom,
+                    customPrompt: customPrompt,
                     vocabulary: vocab
                 )
                 try Task.checkCancellation()
-                guard var latest = transcriptStore.records.first(where: { $0.id == record.id }) else { return }
+                guard !isDeleted else { return }
+                guard var latest = transcriptStore.records.first(where: { $0.id == targetRecordID }) else { return }
                 entitlementManager.consumeCorrectionQuotaIfNeeded()
                 latest.applyCorrection(result)
                 guard transcriptStore.saveIfPresent(latest) else { return }
                 if isEditing {
                     record.applyCorrection(result)
                 } else {
-                    record = transcriptStore.records.first(where: { $0.id == record.id }) ?? latest
+                    record = transcriptStore.records.first(where: { $0.id == targetRecordID }) ?? latest
                 }
-                showingCorrectedBody = true
+                selectedTab = .polished
             } catch is CancellationError {
                 return
             } catch {
@@ -873,15 +1302,19 @@ struct TranscriptDetailView: View {
         diarizationTask?.cancel()
         isDiarizing = true
         let segments = record.segments
+        let targetRecordID = record.id
         diarizationTask = Task { @MainActor in
             do {
                 let result = try await SpeakerDiarizer.diarize(url: url, segments: segments)
                 try Task.checkCancellation()
-                guard var latest = transcriptStore.records.first(where: { $0.id == record.id }) else {
+                guard !isDeleted else {
                     isDiarizing = false
                     return
                 }
-                // 说话人写进 store 中的最新记录，避免覆盖区分期间写入的修正、摘要或编辑。
+                guard var latest = transcriptStore.records.first(where: { $0.id == targetRecordID }) else {
+                    isDiarizing = false
+                    return
+                }
                 for item in result {
                     if let index = latest.segments.firstIndex(where: { $0.id == item.id }) {
                         latest.segments[index].speakerID = item.speakerID
@@ -901,10 +1334,10 @@ struct TranscriptDetailView: View {
                         }
                     }
                 } else {
-                    record = transcriptStore.records.first(where: { $0.id == record.id }) ?? latest
+                    record = transcriptStore.records.first(where: { $0.id == targetRecordID }) ?? latest
                 }
                 isDiarizing = false
-                showingCorrectedBody = false
+                selectedTab = .original
             } catch is CancellationError {
                 return
             } catch {
@@ -927,8 +1360,10 @@ struct TranscriptDetailView: View {
             return
         }
 
+        skippedBackgroundCorrection = false
         summaryTask?.cancel()
         let sourceText = record.summaryInput
+        let targetRecordID = record.id
         summaryTask = Task {
             do {
                 let result = try await correctionService.summarize(
@@ -937,16 +1372,17 @@ struct TranscriptDetailView: View {
                     modelURL: llmURL
                 )
                 try Task.checkCancellation()
-                guard var latest = transcriptStore.records.first(where: { $0.id == record.id }) else { return }
+                guard !isDeleted else { return }
+                guard var latest = transcriptStore.records.first(where: { $0.id == targetRecordID }) else { return }
                 entitlementManager.consumeCorrectionQuotaIfNeeded()
                 latest.applySummary(result)
                 guard transcriptStore.saveIfPresent(latest) else { return }
                 if isEditing {
                     record.applySummary(result)
                 } else {
-                    record = transcriptStore.records.first(where: { $0.id == record.id }) ?? latest
+                    record = transcriptStore.records.first(where: { $0.id == targetRecordID }) ?? latest
                 }
-                isSummaryExpanded = true
+                selectedTab = .summary
             } catch is CancellationError {
                 return
             } catch {
@@ -956,194 +1392,91 @@ struct TranscriptDetailView: View {
     }
 }
 
-// MARK: - AI Actions Sheet
+// MARK: - 1-Tap Style Picker Sheet (「换风格」)
 
-private struct AIActionsSheet: View {
-    let record: TranscriptRecord
-    let hasAudio: Bool
+private struct StylePickerSheet: View {
+    let options: [TranscriptDetailView.QuickStyleOption]
+    let currentStyleLabel: String?
     let isPro: Bool
     let remainingFreeCorrections: Int
     let dailyFreeLimit: Int
-    let customPrompts: [CustomPrompt]
-    @Binding var selectedMode: CorrectionMode
-    @Binding var selectedCustomPromptID: UUID?
-    let isCorrecting: Bool
-    let isSummarizing: Bool
-    let isDiarizing: Bool
-    let onRunCorrection: () -> Void
-    let onRunSummary: () -> Void
-    let onRunDiarization: () -> Void
-    let onClearSpeakers: () -> Void
-    let onRenameSpeaker: (String, String) -> Void
+    let isBusy: Bool
+    let hasText: Bool
+    let onSelectOption: (TranscriptDetailView.QuickStyleOption) -> Void
+    let onOpenCustomPrompts: () -> Void
     let onRequestPro: (ProFeature) -> Void
 
     @Environment(\.dismiss) private var dismiss
 
-    private var isBusy: Bool {
-        isCorrecting || isSummarizing || isDiarizing
-    }
-
-    private var hasText: Bool {
-        !record.fullText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
     var body: some View {
         NavigationStack {
             List {
-                // 1. Style Correction
                 Section {
-                    ForEach(CorrectionMode.allCases) { mode in
-                        let isSelected = selectedCustomPromptID == nil && selectedMode == mode
+                    ForEach(options) { option in
+                        let locked = option.requiresPro && !isPro
+                        let isCurrent = currentStyleLabel == option.title
                         Button {
                             TSHaptics.impact(.light)
-                            selectedCustomPromptID = nil
-                            selectedMode = mode
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(mode.titleZH)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(TSTheme.inkPrimary)
-                                    Text(mode.subtitleZH)
-                                        .font(.caption)
-                                        .foregroundStyle(TSTheme.inkSecondary)
-                                }
-                                Spacer()
-                                if isSelected {
-                                    Image(systemName: "checkmark")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(TSTheme.aiIndigo)
-                                }
-                            }
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    ForEach(customPrompts) { prompt in
-                        let isSelected = isPro && selectedCustomPromptID == prompt.id
-                        Button {
-                            TSHaptics.impact(.light)
-                            if isPro {
-                                selectedCustomPromptID = prompt.id
-                            } else {
+                            if locked {
                                 onRequestPro(.customPrompts)
+                            } else {
+                                onSelectOption(option)
                             }
                         } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
-                                        Text(prompt.name)
-                                            .font(.subheadline.weight(.medium))
+                                        Text(option.title)
+                                            .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(TSTheme.inkPrimary)
-                                        if !isPro {
+                                        if locked {
                                             Text("Pro")
                                                 .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(TSTheme.aiIndigo)
+                                                .foregroundStyle(TSTheme.record)
                                         }
                                     }
-                                    Text("自定义提示词")
+                                    Text(option.subtitle)
                                         .font(.caption)
                                         .foregroundStyle(TSTheme.inkSecondary)
+                                        .lineLimit(2)
                                 }
+
                                 Spacer()
-                                if isSelected {
+
+                                if isCurrent {
                                     Image(systemName: "checkmark")
                                         .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(TSTheme.aiIndigo)
+                                        .foregroundStyle(TSTheme.record)
+                                } else {
+                                    Image(systemName: locked ? "lock" : "wand.and.stars")
+                                        .font(.caption)
+                                        .foregroundStyle(TSTheme.inkTertiary)
                                 }
                             }
+                            .padding(.vertical, 2)
                         }
                         .buttonStyle(.plain)
+                        .disabled(isBusy || !hasText)
                     }
-
-                    Button {
-                        TSHaptics.impact(.light)
-                        onRunCorrection()
-                    } label: {
-                        HStack {
-                            Spacer()
-                            Label("一键 AI 整理", systemImage: "sparkles")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                            Spacer()
-                        }
-                        .padding(.vertical, 6)
-                    }
-                    .listRowBackground(TSTheme.aiIndigo)
-                    .disabled(isBusy || !hasText)
                 } header: {
-                    Text("本地 AI 修正与风格")
+                    Text("轻点即刻按风格整理")
                 } footer: {
                     if !isPro {
                         Text("免费版今日剩余 \(remainingFreeCorrections)/\(dailyFreeLimit) 次本地 AI 整理。")
                     }
                 }
 
-                // 2. Summary & Action Items
-                Section("摘要与待办") {
-                    Button {
-                        TSHaptics.impact(.light)
-                        onRunSummary()
-                    } label: {
-                        Label(
-                            record.hasSummary ? "重新生成摘要与待办" : "生成摘要与待办",
-                            systemImage: "text.badge.checkmark"
-                        )
-                        .foregroundStyle(TSTheme.inkPrimary)
-                    }
-                    .disabled(isBusy || !hasText)
-                }
-
-                // 3. On-Device Speaker Diarization
                 Section {
                     Button {
-                        TSHaptics.impact(.light)
-                        onRunDiarization()
+                        onOpenCustomPrompts()
                     } label: {
-                        Label(
-                            record.speakers.isEmpty ? "开始区分说话人" : "重新区分说话人",
-                            systemImage: "person.2.wave.2"
-                        )
-                        .foregroundStyle(TSTheme.inkPrimary)
-                    }
-                    .disabled(isBusy || !hasAudio || record.segments.isEmpty)
-
-                    ForEach(record.speakers) { speaker in
-                        Button {
-                            onRenameSpeaker(speaker.id, speaker.label)
-                        } label: {
-                            HStack {
-                                Text(speaker.label)
-                                    .foregroundStyle(TSTheme.inkPrimary)
-                                Spacer()
-                                Text("\(speaker.segmentCount) 段")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(TSTheme.inkTertiary)
-                                Image(systemName: "pencil")
-                                    .font(.caption)
-                                    .foregroundStyle(TSTheme.inkTertiary)
-                            }
-                        }
-                    }
-
-                    if !record.speakers.isEmpty {
-                        Button("清除说话人标记", role: .destructive) {
-                            onClearSpeakers()
-                        }
-                        .disabled(isBusy)
-                    }
-                } header: {
-                    Text("端侧说话人区分")
-                } footer: {
-                    if !hasAudio || record.segments.isEmpty {
-                        Text("需要保留原始音频和带时间戳的转写分段。")
-                    } else if !record.speakers.isEmpty {
-                        Text("点击任意说话人可重命名并整篇同步。")
+                        Label("管理自定义提示词与词库", systemImage: "slider.horizontal.3")
+                            .foregroundStyle(TSTheme.inkPrimary)
                     }
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("AI 整理与分析")
+            .navigationTitle("换风格")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -1166,49 +1499,35 @@ private struct OriginalCompareSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 20) {
-                    if let notices = record.correctionGuardNotices, !notices.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("防改写护栏")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(TSTheme.inkSecondary)
-                            ForEach(notices, id: \.self) { notice in
-                                Text("• \(notice)")
-                                    .font(.caption)
-                                    .foregroundStyle(TSTheme.inkSecondary)
-                            }
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(TSTheme.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-
-                    if record.hasCorrection {
+                VStack(alignment: .leading, spacing: 24) {
+                    if !correctedParagraphs.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
-                                Text("AI 修正稿（\(record.correctionStyleLabel ?? "已整理")）")
+                                Text("整理稿 · \(record.correctionStyleLabel ?? "已整理")")
                                     .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(TSTheme.aiIndigo)
+                                    .foregroundStyle(TSTheme.record)
                                 Spacer()
                                 Button("复制") {
-                                    if let text = record.correctedText { onCopy(text) }
+                                    onCopy(record.correctedText ?? "")
                                 }
                                 .font(.caption.weight(.medium))
-                                .foregroundStyle(TSTheme.aiIndigo)
+                                .foregroundStyle(TSTheme.inkSecondary)
                             }
 
-                            ForEach(Array(correctedParagraphs.enumerated()), id: \.offset) { _, paragraph in
-                                Text(paragraph)
-                                    .font(.system(size: 15))
-                                    .foregroundStyle(TSTheme.inkPrimary)
-                                    .lineSpacing(5)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            LazyVStack(alignment: .leading, spacing: 12) {
+                                ForEach(Array(correctedParagraphs.enumerated()), id: \.offset) { _, paragraph in
+                                    Text(paragraph)
+                                        .font(.system(size: 16))
+                                        .foregroundStyle(TSTheme.inkPrimary)
+                                        .lineSpacing(6)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
 
                             if let modelName = record.correctionModelName {
                                 Text(correctionFootnote(modelName: modelName))
-                                    .font(.caption2)
+                                    .font(.caption)
                                     .foregroundStyle(TSTheme.inkTertiary)
                             }
                         }
@@ -1218,35 +1537,37 @@ private struct OriginalCompareSheet: View {
 
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("原始语音转写")
+                            Text("原始转写")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(TSTheme.inkSecondary)
                             Spacer()
-                            Button("复制原文") {
+                            Button("复制") {
                                 onCopy(record.fullText)
                             }
                             .font(.caption.weight(.medium))
                             .foregroundStyle(TSTheme.inkSecondary)
                         }
 
-                        ForEach(Array(originalParagraphs.enumerated()), id: \.offset) { _, paragraph in
-                            Text(paragraph)
-                                .font(.system(size: 15))
-                                .foregroundStyle(TSTheme.inkSecondary)
-                                .lineSpacing(5)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                        LazyVStack(alignment: .leading, spacing: 12) {
+                            ForEach(Array(originalParagraphs.enumerated()), id: \.offset) { _, paragraph in
+                                Text(paragraph)
+                                    .font(.system(size: 15.5))
+                                    .foregroundStyle(TSTheme.inkSecondary)
+                                    .lineSpacing(6)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         }
                     }
                 }
-                .padding(20)
+                .padding(TSTheme.pageMargin)
             }
-            .background(TSTheme.surface.ignoresSafeArea())
-            .navigationTitle("原文与修正对比")
+            .background(TSTheme.readingCanvas.ignoresSafeArea())
+            .navigationTitle("对比原文")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                    Button("关闭") { dismiss() }
                 }
             }
         }
@@ -1254,13 +1575,13 @@ private struct OriginalCompareSheet: View {
 
     private func correctionFootnote(modelName: String) -> String {
         if let sec = record.correctionLatencySeconds {
-            return "由 \(modelName) 本地修正 · \(String(format: "%.1fs", sec))"
+            return "由 \(modelName) 本地整理 · \(String(format: "%.1fs", sec))"
         }
-        return "由 \(modelName) 本地修正"
+        return "由 \(modelName) 本地整理"
     }
 }
 
-// MARK: - Folder & Tags Organization Sheet
+// MARK: - Detail Organization Sheet
 
 private struct DetailOrganizationSheet: View {
     @Binding var record: TranscriptRecord
@@ -1293,35 +1614,40 @@ private struct DetailOrganizationSheet: View {
                         }
                         .disabled(newFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
+                    if let error = transcriptStore.organizationError {
+                        Text(error).font(.caption).foregroundStyle(TSTheme.destructive)
+                    }
                 }
 
-                Section("标签") {
+                Section {
                     HStack {
-                        TextField("添加标签（逗号或空格分隔）", text: $newTags)
+                        TextField("输入标签，用逗号分隔", text: $newTags)
                             .onSubmit { appendTypedTags() }
                         Button("添加") { appendTypedTags() }
-                            .disabled(newTags.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(TranscriptOrganization.parseTags(newTags).isEmpty)
                     }
-
-                    if !tags.isEmpty {
-                        ForEach(tags, id: \.self) { tag in
-                            HStack {
-                                Text("#\(tag)")
-                                    .foregroundStyle(TSTheme.inkPrimary)
-                                Spacer()
-                                Button(role: .destructive) {
-                                    tags.removeAll { $0 == tag }
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundStyle(TSTheme.inkTertiary)
-                                }
-                                .buttonStyle(.plain)
+                    ForEach(tags, id: \.self) { tag in
+                        HStack {
+                            Label(tag, systemImage: "tag")
+                            Spacer()
+                            Button(role: .destructive) {
+                                tags.removeAll { $0 == tag }
+                            } label: {
+                                Image(systemName: "minus.circle")
                             }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("删除标签 \(tag)")
                         }
                     }
+                } header: {
+                    Text("标签")
+                } footer: {
+                    Text("可一次输入多个标签，例如：会议，产品，重要")
                 }
 
-                let suggestions = transcriptStore.allTags.filter { !tags.contains($0) }
+                let suggestions = transcriptStore.allTags.filter { existing in
+                    !tags.contains { $0.localizedCaseInsensitiveCompare(existing) == .orderedSame }
+                }
                 if !suggestions.isEmpty {
                     Section("已有标签") {
                         ForEach(suggestions, id: \.self) { tag in
@@ -1370,7 +1696,7 @@ private struct DetailOrganizationSheet: View {
     }
 }
 
-// MARK: - Export Format Sheet
+// MARK: - Export Format Sheet (Low-Frequency Multi-Format File Export)
 
 private struct ExportFormatSheet: View {
     let record: TranscriptRecord
@@ -1393,31 +1719,6 @@ private struct ExportFormatSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("快捷复制") {
-                    if let corrected = record.correctedText, !corrected.isEmpty {
-                        Button {
-                            onCopy(corrected)
-                        } label: {
-                            Label("复制 AI 修正版", systemImage: "sparkles")
-                                .foregroundStyle(TSTheme.inkPrimary)
-                        }
-                    }
-                    if let summary = record.summaryText, !summary.isEmpty {
-                        Button {
-                            onCopy(summary)
-                        } label: {
-                            Label("复制摘要与待办", systemImage: "list.bullet.rectangle")
-                                .foregroundStyle(TSTheme.inkPrimary)
-                        }
-                    }
-                    Button {
-                        onCopy(record.fullText)
-                    } label: {
-                        Label("复制原始转写", systemImage: "doc.on.doc")
-                            .foregroundStyle(TSTheme.inkPrimary)
-                    }
-                }
-
                 Section("导出文件") {
                     ForEach(ExportFormat.allCases) { fmt in
                         let info = meta(for: fmt)
@@ -1439,7 +1740,7 @@ private struct ExportFormatSheet: View {
                                         if locked {
                                             Text("Pro")
                                                 .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(TSTheme.aiIndigo)
+                                                .foregroundStyle(TSTheme.record)
                                         }
                                     }
                                     Text(info.desc)
@@ -1459,7 +1760,7 @@ private struct ExportFormatSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("导出与分享")
+            .navigationTitle("导出文件")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -1478,151 +1779,4 @@ private struct ActivityShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
-}
-
-// MARK: - Sticky Restrained Audio Player Bar
-//
-// Isolated leaf view so that only this bar observes high-frequency playback.currentTime.
-// TranscriptDetailView and TranscriptSegmentRow never read currentTime.
-
-private struct AudioPlayerHeaderView: View {
-    let playback: AudioPlaybackService
-    let audioURL: URL?
-    let fallbackDuration: Double
-    let rates: [Float]
-
-    /// Real amplitude samples extracted from the recording. Empty until loaded
-    /// (or when the file is missing), in which case RealAudioWaveformView draws a flat line.
-    @State private var waveformSamples: [Float] = []
-
-    var body: some View {
-        let effectiveDuration = max(1, playback.duration > 0 ? playback.duration : fallbackDuration)
-        VStack(spacing: 8) {
-            HStack(spacing: 12) {
-                Button {
-                    TSHaptics.impact(.light)
-                    playback.togglePlayPause()
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(TSTheme.inkPrimary)
-                            .frame(width: 34, height: 34)
-                        Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(TSTheme.surface)
-                            .offset(x: playback.isPlaying ? 0 : 1)
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(playback.isPlaying ? "暂停播放" : "开始播放")
-
-                RealAudioWaveformView(
-                    samples: waveformSamples,
-                    currentTime: playback.currentTime,
-                    duration: effectiveDuration,
-                    onSeek: { time in
-                        playback.seek(to: min(effectiveDuration, max(0, time)), autoPlay: playback.isPlaying)
-                    },
-                    compact: true
-                )
-
-                Menu {
-                    ForEach(rates, id: \.self) { rate in
-                        Button("\(String(format: "%.2gx", rate))") {
-                            playback.playbackRate = rate
-                        }
-                    }
-                } label: {
-                    Text("\(String(format: "%.2gx", playback.playbackRate))")
-                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(TSTheme.inkSecondary)
-                        .frame(minWidth: 32, alignment: .trailing)
-                }
-                .accessibilityLabel("播放倍速")
-            }
-
-            HStack(spacing: 16) {
-                Text("\(TranscriptExporter.formatClock(playback.currentTime)) / \(TranscriptExporter.formatClock(effectiveDuration))")
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(TSTheme.inkTertiary)
-
-                Spacer()
-
-                Button {
-                    TSHaptics.impact(.light)
-                    playback.seek(to: max(0, playback.currentTime - 15), autoPlay: playback.isPlaying)
-                } label: {
-                    Image(systemName: "gobackward.15")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(TSTheme.inkSecondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("后退 15 秒")
-
-                Button {
-                    TSHaptics.impact(.light)
-                    playback.seek(to: min(effectiveDuration, playback.currentTime + 15), autoPlay: playback.isPlaying)
-                } label: {
-                    Image(systemName: "goforward.15")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(TSTheme.inkSecondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("前进 15 秒")
-            }
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
-        .background(TSTheme.surface)
-        .task(id: audioURL) {
-            guard let audioURL else {
-                waveformSamples = []
-                return
-            }
-            let samples = await AudioWaveformExtractor.waveform(for: audioURL)
-            guard !Task.isCancelled else { return }
-            waveformSamples = samples
-        }
-    }
-}
-
-// MARK: - Isolated Streaming Progress Box
-
-/// Leaf view that isolates `correctionService.progress`, `statusMessage`, and `streamingPreview`
-/// observation so `TranscriptDetailView` and its `ScrollView` never re-render or shift height while scrolling.
-private struct AIStreamingProgressBox: View {
-    let correctionService: TranscriptCorrectionService
-    let showCancelButton: Bool
-    let onCancel: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ProgressView(value: correctionService.progress)
-                .tint(TSTheme.aiIndigo)
-
-            HStack {
-                Text(correctionService.statusMessage)
-                    .font(.caption)
-                    .foregroundStyle(TSTheme.inkSecondary)
-                    .lineLimit(1)
-                Spacer()
-                if showCancelButton {
-                    Button("取消", role: .destructive, action: onCancel)
-                        .font(.caption.weight(.semibold))
-                }
-            }
-
-            if !correctionService.streamingPreview.isEmpty {
-                Text(correctionService.streamingPreview)
-                    .font(.footnote)
-                    .foregroundStyle(TSTheme.inkPrimary)
-                    .lineLimit(4)
-                    .truncationMode(.head)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, minHeight: 74, maxHeight: 74, alignment: .topLeading)
-                    .clipped()
-                    .background(TSTheme.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-        }
-    }
 }
