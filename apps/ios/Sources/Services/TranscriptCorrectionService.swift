@@ -1,6 +1,236 @@
 import Foundation
 import Observation
 import UIKit
+import os
+
+private let correctionLogger = Logger(subsystem: "com.doctoroyy.tinyscribe", category: "TranscriptCorrectionService")
+
+// MARK: - AI Engine Preference & 3-Tier Router
+
+public enum AIEnginePreference: String, CaseIterable, Identifiable, Codable, Sendable {
+    case autoFast
+    case appleIntelligence
+    case localQwen
+    case cloudBYOK
+
+    public var id: String { rawValue }
+
+    public var titleZH: String {
+        switch self {
+        case .autoFast: return "自动极速（推荐）"
+        case .appleIntelligence: return "仅 Apple 端侧智能"
+        case .localQwen: return "仅本地千问"
+        case .cloudBYOK: return "云端极速 API"
+        }
+    }
+
+    public var subtitleZH: String {
+        switch self {
+        case .autoFast:
+            return "优先使用已开启的云端 Key 或 Apple 端侧智能，否则自动走本地极速千问"
+        case .appleIntelligence:
+            return "零下载使用系统内置端侧模型（需 iOS 26+ 并开启 Apple 智能）"
+        case .localQwen:
+            return "100% 离线使用本地千问模型，不经网络"
+        case .cloudBYOK:
+            return "使用你自己的 API Key 秒级整理，断网或出错时自动回退本地"
+        }
+    }
+}
+
+public enum AIEngineBackend: String, Equatable, Sendable {
+    case cloudBYOK
+    case appleIntelligence
+    case localQwen
+}
+
+public enum AIEnginePreferenceStore {
+    public static let preferenceKey = "tinyscribe.ai.enginePreference"
+
+    public static func load(defaults: UserDefaults = .standard) -> AIEnginePreference {
+        guard let raw = defaults.string(forKey: preferenceKey),
+              let pref = AIEnginePreference(rawValue: raw) else {
+            return .autoFast
+        }
+        return pref
+    }
+
+    public static func save(_ preference: AIEnginePreference, defaults: UserDefaults = .standard) {
+        defaults.set(preference.rawValue, forKey: preferenceKey)
+    }
+}
+
+public enum AIEngineRouter {
+    /// Resolves the ordered execution chain (primary + fallbacks) for a given preference and runtime capabilities.
+    public static func resolveChain(
+        preference: AIEnginePreference,
+        cloudReady: Bool,
+        appleAvailable: Bool,
+        localAvailable: Bool
+    ) -> [AIEngineBackend] {
+        var chain: [AIEngineBackend] = []
+        switch preference {
+        case .autoFast:
+            if cloudReady { chain.append(.cloudBYOK) }
+            if appleAvailable { chain.append(.appleIntelligence) }
+            if localAvailable { chain.append(.localQwen) }
+        case .appleIntelligence:
+            if appleAvailable { chain.append(.appleIntelligence) }
+        case .localQwen:
+            if localAvailable { chain.append(.localQwen) }
+        case .cloudBYOK:
+            if cloudReady { chain.append(.cloudBYOK) }
+            if localAvailable { chain.append(.localQwen) }
+        }
+        return chain
+    }
+}
+
+// MARK: - Diff/Patch Correction
+
+public struct TranscriptDiffPatch: Codable, Equatable, Sendable {
+    public let f: String
+    public let t: String
+
+    public init(f: String, t: String) {
+        self.f = f
+        self.t = t
+    }
+}
+
+public struct TranscriptDiffApplyResult: Equatable, Sendable {
+    public let text: String
+    public let parsedValidJSON: Bool
+    public let appliedCount: Int
+    public let skippedCount: Int
+}
+
+public enum TranscriptDiffApplier {
+    private static let punctuationChars: Set<Character> = ["。", "，", "！", "？", "；", "：", ".", ",", "!", "?", ";", ":"]
+
+    /// Decides whether fast JSON diff-patch mode should be used instead of full autoregressive rewrite.
+    /// Diff-patch cuts decode tokens by ~80-90% for basic typo/punctuation fixes on already-punctuated text.
+    public static func shouldUseDiffPatch(
+        text: String,
+        mode: CorrectionMode,
+        customPrompt: CustomPrompt?
+    ) -> Bool {
+        guard mode == .lightFix, customPrompt == nil else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 16 else { return false }
+        // If a long transcript has zero punctuation at all, full rewrite does better at inserting sentence breaks.
+        if trimmed.count > 40 && !trimmed.contains(where: { punctuationChars.contains($0) }) {
+            return false
+        }
+        return true
+    }
+
+    /// Extracts the JSON array payload from raw model output (handling `<think>` tags and markdown fences).
+    public static func extractJSONArray(from rawOutput: String) -> String? {
+        var cleaned = rawOutput
+        while let start = cleaned.range(of: "<think>"),
+              let end = cleaned.range(of: "</think>", range: start.upperBound..<cleaned.endIndex) {
+            cleaned.removeSubrange(start.lowerBound..<end.upperBound)
+        }
+        if let start = cleaned.range(of: "<think>") {
+            cleaned.removeSubrange(start.lowerBound..<cleaned.endIndex)
+        }
+        cleaned = cleaned.replacingOccurrences(of: "</think>", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Strip markdown code fences if present
+        if cleaned.hasPrefix("```") {
+            if let firstNewline = cleaned.firstIndex(of: "\n") {
+                cleaned = String(cleaned[cleaned.index(after: firstNewline)...])
+            }
+            if let closingFence = cleaned.range(of: "```", options: .backwards) {
+                cleaned = String(cleaned[..<closingFence.lowerBound])
+            }
+            cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        guard let openBracket = cleaned.firstIndex(of: "["),
+              let closeBracket = cleaned.lastIndex(of: "]"),
+              openBracket <= closeBracket else {
+            return nil
+        }
+        return String(cleaned[openBracket...closeBracket])
+    }
+
+    public static func parsePatches(from rawOutput: String) -> [TranscriptDiffPatch]? {
+        guard let jsonString = extractJSONArray(from: rawOutput),
+              let data = jsonString.data(using: .utf8) else {
+            return nil
+        }
+        return try? JSONDecoder().decode([TranscriptDiffPatch].self, from: data)
+    }
+
+    /// Deterministically applies validated diff patches to `originalText` without corrupting untouched spans.
+    public static func apply(rawModelOutput: String, to originalText: String) -> TranscriptDiffApplyResult {
+        guard let patches = parsePatches(from: rawModelOutput) else {
+            return TranscriptDiffApplyResult(
+                text: originalText,
+                parsedValidJSON: false,
+                appliedCount: 0,
+                skippedCount: 0
+            )
+        }
+        guard !patches.isEmpty else {
+            return TranscriptDiffApplyResult(
+                text: originalText,
+                parsedValidJSON: true,
+                appliedCount: 0,
+                skippedCount: 0
+            )
+        }
+
+        var result = originalText
+        var cursor = result.startIndex
+        var applied = 0
+        var skipped = 0
+
+        for patch in patches {
+            let find = patch.f
+            let replace = patch.t
+            // Safety checks: non-empty source, actual change, avoid destructive large deletions.
+            guard !find.isEmpty,
+                  find != replace,
+                  find.count <= result.count,
+                  !(replace.isEmpty && find.count > 12) else {
+                skipped += 1
+                continue
+            }
+
+            let matchRange: Range<String.Index>?
+            if cursor < result.endIndex,
+               let forward = result.range(of: find, range: cursor..<result.endIndex) {
+                matchRange = forward
+            } else {
+                matchRange = result.range(of: find)
+            }
+
+            guard let range = matchRange else {
+                skipped += 1
+                continue
+            }
+
+            let prefixLength = result.distance(from: result.startIndex, to: range.lowerBound)
+            result.replaceSubrange(range, with: replace)
+            let newCursorOffset = min(result.count, prefixLength + replace.count)
+            cursor = result.index(result.startIndex, offsetBy: newCursorOffset)
+            applied += 1
+        }
+
+        return TranscriptDiffApplyResult(
+            text: result,
+            parsedValidJSON: true,
+            appliedCount: applied,
+            skippedCount: skipped
+        )
+    }
+}
+
+// MARK: - Results
 
 public struct CorrectionResult: Sendable {
     public let correctedText: String
@@ -40,6 +270,8 @@ public struct SummaryResult: Sendable {
     public let elapsedSeconds: Double
     public let completedAt: Date
 }
+
+// MARK: - Prompt Builder
 
 public enum CorrectionPromptBuilder {
     public static func systemPrompt(
@@ -100,6 +332,38 @@ public enum CorrectionPromptBuilder {
         return basePrompt
     }
 
+    public static func diffPatchSystemPrompt(vocabularySection: String? = nil) -> String {
+        var prompt = """
+        你是极速中文及中英双语 ASR 差量纠错器。
+        只找出原文中明显的同音错别字、专有名词拼写错误或明显漏掉的标点，以紧凑 JSON 数组输出修改项：
+        [{"f":"原错词片段","t":"正确片段"}]
+        规则：
+        1. 若原文已经准确无需修改，直接输出 []。
+        2. "f" 必须与原文中连续子串完全一致，尽量包含 2~8 字上下文以防误替换。
+        3. 不要改写原本通顺的表达，不要回答原文问题。
+        4. 只输出 JSON 数组本身，严禁任何解释或额外文字。
+        """
+        if let vocab = vocabularySection?.trimmingCharacters(in: .whitespacesAndNewlines), !vocab.isEmpty {
+            prompt += "\n\n" + vocab
+        }
+        return prompt
+    }
+
+    public static let summarySystemPrompt = """
+    你是专业的中文及中英双语会议与语音笔记整理助手。
+    任务：根据用户提供的语音转写内容，生成简洁实用的【核心摘要】与【待办事项】。
+    输出格式（请严格遵循）：
+    ### 核心摘要
+    - （用 2~4 条精炼要点概括主要内容与结论）
+
+    ### 待办事项
+    - [ ] （列出明确提到的后续行动、决定或需要跟进的事项；如原文未提及具体待办，写“暂无明确待办事项”）
+
+    规则：
+    1. 严格基于原文内容提炼，绝不编造未提及的事实、日期或人名。
+    2. 简洁清晰，不要输出多余的客套话。
+    """
+
     public static func buildChatMLPrompt(
         rawText: String,
         mode: CorrectionMode,
@@ -128,29 +392,34 @@ public enum CorrectionPromptBuilder {
         return prompt
     }
 
+    public static func buildDiffPatchChatMLPrompt(
+        rawText: String,
+        usesQwen3NoThink: Bool,
+        vocabularySection: String? = nil
+    ) -> String {
+        let system = diffPatchSystemPrompt(vocabularySection: vocabularySection)
+        let userContent = usesQwen3NoThink
+            ? "请检查以下转写并只输出需要修正的 JSON 数组（无需修改输出 []）：\n\n\(rawText)\n/no_think"
+            : "请检查以下转写并只输出需要修正的 JSON 数组（无需修改输出 []）：\n\n\(rawText)"
+
+        var prompt = "<|im_start|>system\n\(system)<|im_end|>\n"
+        prompt += "<|im_start|>user\n\(userContent)<|im_end|>\n"
+        prompt += "<|im_start|>assistant\n"
+        if usesQwen3NoThink {
+            prompt += "<think>\n\n</think>\n"
+        }
+        return prompt
+    }
+
     public static func buildSummaryChatMLPrompt(
         text: String,
         usesQwen3NoThink: Bool
     ) -> String {
-        let system = """
-        你是专业的中文及中英双语会议与语音笔记整理助手。
-        任务：根据用户提供的语音转写内容，生成简洁实用的【核心摘要】与【待办事项】。
-        输出格式（请严格遵循）：
-        ### 核心摘要
-        - （用 2~4 条精炼要点概括主要内容与结论）
-
-        ### 待办事项
-        - [ ] （列出明确提到的后续行动、决定或需要跟进的事项；如原文未提及具体待办，写“暂无明确待办事项”）
-
-        规则：
-        1. 严格基于原文内容提炼，绝不编造未提及的事实、日期或人名。
-        2. 简洁清晰，不要输出多余的客套话。
-        """
         let userContent = usesQwen3NoThink
             ? "请为以下语音转写生成摘要与待办：\n\n\(text)\n/no_think"
             : "请为以下语音转写生成摘要与待办：\n\n\(text)"
 
-        var prompt = "<|im_start|>system\n\(system)<|im_end|>\n"
+        var prompt = "<|im_start|>system\n\(summarySystemPrompt)<|im_end|>\n"
         prompt += "<|im_start|>user\n\(userContent)<|im_end|>\n"
         prompt += "<|im_start|>assistant\n"
         if usesQwen3NoThink {
@@ -299,6 +568,8 @@ public enum TranscriptChunker {
     }
 }
 
+// MARK: - TranscriptCorrectionService
+
 @MainActor
 @Observable
 public final class TranscriptCorrectionService {
@@ -309,9 +580,16 @@ public final class TranscriptCorrectionService {
     public private(set) var progress: Double = 0
     public private(set) var streamingPreview = ""
 
+    public var enginePreference: AIEnginePreference {
+        didSet { AIEnginePreferenceStore.save(enginePreference) }
+    }
+
     public static let deferredMessage = "应用在后台，回到前台后继续 AI 修正…"
 
     private let llmEngine = LocalLLMEngine()
+    private let appleFMEngine = AppleFoundationModelsEngine()
+    private let cloudEngine = OpenAICompatibleLLMEngine()
+
     private var memoryWarningObserver: NSObjectProtocol?
     private var activeObserver: NSObjectProtocol?
     private var pendingUnload = false
@@ -323,14 +601,21 @@ public final class TranscriptCorrectionService {
     }
 
     public init() {
+        self.enginePreference = AIEnginePreferenceStore.load()
+
+        // Only unload on real system memory pressure when idle, avoiding repeated cold reloads.
         memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            Task {
-                await self.unloadModel()
+            Task { @MainActor in
+                if self.isCorrecting || self.isSummarizing {
+                    self.pendingUnload = true
+                } else {
+                    await self.unloadModel()
+                }
             }
         }
         activeObserver = NotificationCenter.default.addObserver(
@@ -346,6 +631,35 @@ public final class TranscriptCorrectionService {
         LLMForegroundGate.shared.observeApplicationLifecycle()
     }
 
+    /// Smart post-recording auto-correction gate:
+    /// When high-accuracy ASR (e.g. Apple SpeechAnalyzer) already produced a clean transcript,
+    /// skip slow local Qwen auto-correction by default so the user sees accurate text in 1-2s;
+    /// still auto-polish immediately if fast Cloud BYOK or Apple FoundationModels is ready.
+    public nonisolated static func shouldAutoCorrectAfterRecording(
+        isHighAccuracyASR: Bool,
+        preference: AIEnginePreference = AIEnginePreferenceStore.load(),
+        cloudConfig: CloudLLMConfiguration = CloudLLMSettingsStore.load(),
+        appleAvailable: Bool = AppleFoundationModelsEngine.isAvailable
+    ) -> Bool {
+        guard isHighAccuracyASR else { return true }
+        let chain = AIEngineRouter.resolveChain(
+            preference: preference,
+            cloudReady: cloudConfig.isReady,
+            appleAvailable: appleAvailable,
+            localAvailable: true
+        )
+        guard let primary = chain.first else { return false }
+        switch primary {
+        case .cloudBYOK, .appleIntelligence:
+            return true
+        case .localQwen:
+            return false
+        }
+    }
+
+    public func prewarmLocalModel(at url: URL, contextSize: UInt32 = LLMRuntimeConfig.maxContextSize) async {
+        await llmEngine.prewarm(at: url, contextSize: contextSize)
+    }
 
     private nonisolated static func previewTail(_ text: String, maxCharacters: Int = 240) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -411,6 +725,8 @@ public final class TranscriptCorrectionService {
         }
     }
 
+    // MARK: - Correct (3-Tier Fast Routing + Diff Patch)
+
     public func correct(
         text: String,
         mode: CorrectionMode,
@@ -438,8 +754,6 @@ public final class TranscriptCorrectionService {
         isDeferredUntilForeground = false
         streamingPreview = ""
         progress = 0.05
-        statusMessage = "正在加载本地大模型 \(model.shortName)…"
-        onProgress?(0.05, statusMessage)
 
         let lease = BackgroundTaskLease(name: "TinyScribe.LLMCorrection")
         correctionLease = lease
@@ -451,63 +765,134 @@ public final class TranscriptCorrectionService {
             isDeferredUntilForeground = false
         }
 
-        let engine = llmEngine
-        try await runInForeground(resumeMessage: "正在加载本地大模型 \(model.shortName)…") {
-            try await engine.loadModel(at: modelURL, contextSize: model.contextSize)
+        let cloudConfig = CloudLLMSettingsStore.load()
+        let appleReady = AppleFoundationModelsEngine.isAvailable
+        let localReady = FileManager.default.fileExists(atPath: modelURL.path)
+        let chain = AIEngineRouter.resolveChain(
+            preference: enginePreference,
+            cloudReady: cloudConfig.isReady,
+            appleAvailable: appleReady,
+            localAvailable: localReady || enginePreference == .localQwen || enginePreference == .autoFast
+        )
+
+        var lastError: Error?
+        for backend in chain {
+            try Task.checkCancellation()
+            do {
+                let result: CorrectionResult
+                switch backend {
+                case .cloudBYOK:
+                    result = try await correctWithCloudBYOK(
+                        trimmed: trimmed,
+                        mode: mode,
+                        config: cloudConfig,
+                        customPrompt: customPrompt,
+                        vocabulary: vocabulary,
+                        startedAt: startedAt,
+                        onProgress: onProgress
+                    )
+                case .appleIntelligence:
+                    result = try await correctWithAppleFM(
+                        trimmed: trimmed,
+                        mode: mode,
+                        customPrompt: customPrompt,
+                        vocabulary: vocabulary,
+                        startedAt: startedAt,
+                        onProgress: onProgress
+                    )
+                case .localQwen:
+                    result = try await correctWithLocalQwen(
+                        trimmed: trimmed,
+                        mode: mode,
+                        model: model,
+                        modelURL: modelURL,
+                        customPrompt: customPrompt,
+                        vocabulary: vocabulary,
+                        startedAt: startedAt,
+                        onProgress: onProgress
+                    )
+                }
+
+                let saveLease = BackgroundTaskLease(name: "TinyScribe.SaveCorrection")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                    MainActor.assumeIsolated { saveLease.end() }
+                }
+                return result
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+                correctionLogger.warning("Backend \(backend.rawValue, privacy: .public) failed: \(error.localizedDescription, privacy: .public); trying fallback if available")
+            }
         }
 
-        let preview = LLMPreviewSession()
-        defer { preview.close() }
+        throw lastError ?? LocalLLMError.notLoaded
+    }
 
-        let chunks = TranscriptChunker.chunkText(trimmed, maxCharacters: 550)
+    private func correctWithCloudBYOK(
+        trimmed: String,
+        mode: CorrectionMode,
+        config: CloudLLMConfiguration,
+        customPrompt: CustomPrompt?,
+        vocabulary: CustomVocabularyStore?,
+        startedAt: Date,
+        onProgress: ((Double, String) -> Void)?
+    ) async throws -> CorrectionResult {
+        let styleTitle = customPrompt?.name ?? mode.titleZH
+        statusMessage = "正在云端极速\(styleTitle)…"
+        progress = 0.25
+        onProgress?(0.25, statusMessage)
+
+        let vocabSection = vocabulary?.llmPromptSection
+        let useDiff = TranscriptDiffApplier.shouldUseDiffPatch(text: trimmed, mode: mode, customPrompt: customPrompt)
+        let chunks = TranscriptChunker.chunkText(trimmed, maxCharacters: 1800)
         var correctedChunks: [String] = []
         var guardNotices: [String] = []
-        let vocabSection = vocabulary?.llmPromptSection
 
         for (index, chunk) in chunks.enumerated() {
             try Task.checkCancellation()
-            let styleTitle = customPrompt?.name ?? mode.titleZH
-            let chunkHeader = chunks.count > 1
-                ? "正在本地 AI \(styleTitle)（第 \(index + 1)/\(chunks.count) 段）…"
-                : "正在本地 AI \(styleTitle)…"
-            statusMessage = chunkHeader
-            let baseProgress = 0.15 + 0.80 * (Double(index) / Double(max(1, chunks.count)))
+            let baseProgress = 0.25 + 0.65 * (Double(index) / Double(max(1, chunks.count)))
             progress = baseProgress
-            onProgress?(baseProgress, chunkHeader)
+            onProgress?(baseProgress, statusMessage)
 
-            let prompt = CorrectionPromptBuilder.buildChatMLPrompt(
-                rawText: chunk,
-                mode: mode,
-                usesQwen3NoThink: model.usesQwen3NoThink,
-                customInstruction: customPrompt?.instruction,
-                vocabularySection: vocabSection
-            )
-            let maxTokens = min(1400, max(256, Int(Double(chunk.count) * 1.8)))
-            let completedPrefix = correctedChunks.joined(separator: "\n\n")
-
-            let rawGenerated = try await runInForeground(resumeMessage: chunkHeader) {
-                try await engine.generate(
-                    prompt: prompt,
-                    maxTokens: maxTokens,
-                    temperature: 0.15,
-                    topP: 0.9,
-                    stopStrings: ["<|im_end|>", "<|endoftext|>", "<|im_start|>"]
-                ) { partial in
-                    // Runs on the inference queue: sanitize/join off the main thread and
-                    // forward to the UI at most once per throttle interval.
-                    guard preview.shouldPublishStreamingUpdate() else { return }
-                    let cleanedPartial = CorrectionOutputSanitizer.sanitize(partial, fallbackOriginal: chunk)
-                    let tail = Self.previewTail(cleanedPartial)
-                    Task { @MainActor in
-                        guard preview.isOpen else { return }
-                        self.streamingPreview = tail
-                    }
-                }
+            let rawOut: String
+            if useDiff {
+                let sys = CorrectionPromptBuilder.diffPatchSystemPrompt(vocabularySection: vocabSection)
+                let user = "请检查以下转写并只输出需要修正的 JSON 数组（无需修改输出 []）：\n\n\(chunk)"
+                rawOut = try await cloudEngine.generate(
+                    systemPrompt: sys,
+                    userPrompt: user,
+                    temperature: 0.0,
+                    maxTokens: 400,
+                    config: config
+                )
+            } else {
+                let sys = CorrectionPromptBuilder.systemPrompt(
+                    for: mode,
+                    customInstruction: customPrompt?.instruction,
+                    vocabularySection: vocabSection
+                )
+                let user = "请处理以下语音转写文本（直接输出结果）：\n\n\(chunk)"
+                let temp: Double = (mode == .lightFix && customPrompt == nil) ? 0.0 : 0.15
+                rawOut = try await cloudEngine.generate(
+                    systemPrompt: sys,
+                    userPrompt: user,
+                    temperature: temp,
+                    maxTokens: min(2400, max(384, Int(Double(chunk.count) * 1.6))),
+                    config: config
+                )
             }
 
-            let sanitized = CorrectionOutputSanitizer.sanitize(rawGenerated, fallbackOriginal: chunk)
+            let candidateRaw: String
+            if useDiff {
+                let patchResult = TranscriptDiffApplier.apply(rawModelOutput: rawOut, to: chunk)
+                candidateRaw = patchResult.parsedValidJSON ? patchResult.text : chunk
+            } else {
+                candidateRaw = CorrectionOutputSanitizer.sanitize(rawOut, fallbackOriginal: chunk)
+            }
+
             let baseline = vocabulary?.applyDeterministicReplacements(to: chunk) ?? chunk
-            let candidate = vocabulary?.applyDeterministicReplacements(to: sanitized) ?? sanitized
+            let candidate = vocabulary?.applyDeterministicReplacements(to: candidateRaw) ?? candidateRaw
             let decision = CorrectionGuard.evaluate(
                 original: baseline,
                 corrected: candidate,
@@ -531,10 +916,236 @@ public final class TranscriptCorrectionService {
         progress = 1.0
         onProgress?(1.0, "修正完成")
 
-        let saveLease = BackgroundTaskLease(name: "TinyScribe.SaveCorrection")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-            MainActor.assumeIsolated { saveLease.end() }
+        return CorrectionResult(
+            correctedText: finalOutput,
+            mode: mode,
+            customPromptName: customPrompt?.name,
+            modelID: "cloud:\(config.modelName)",
+            modelDisplayName: "\(config.provider.displayNameZH) · \(config.modelName)",
+            elapsedSeconds: elapsed,
+            completedAt: Date(),
+            guardNotices: guardNotices
+        )
+    }
+
+    private func correctWithAppleFM(
+        trimmed: String,
+        mode: CorrectionMode,
+        customPrompt: CustomPrompt?,
+        vocabulary: CustomVocabularyStore?,
+        startedAt: Date,
+        onProgress: ((Double, String) -> Void)?
+    ) async throws -> CorrectionResult {
+        let styleTitle = customPrompt?.name ?? mode.titleZH
+        statusMessage = "正在 Apple 端侧智能\(styleTitle)…"
+        progress = 0.15
+        onProgress?(0.15, statusMessage)
+
+        let vocabSection = vocabulary?.llmPromptSection
+        let useDiff = TranscriptDiffApplier.shouldUseDiffPatch(text: trimmed, mode: mode, customPrompt: customPrompt)
+        let chunks = TranscriptChunker.chunkText(trimmed, maxCharacters: AppleFoundationModelsEngine.maxChunkCharacters)
+        var correctedChunks: [String] = []
+        var guardNotices: [String] = []
+
+        for (index, chunk) in chunks.enumerated() {
+            try Task.checkCancellation()
+            let chunkHeader = chunks.count > 1
+                ? "正在 Apple 端侧智能\(styleTitle)（第 \(index + 1)/\(chunks.count) 段）…"
+                : "正在 Apple 端侧智能\(styleTitle)…"
+            statusMessage = chunkHeader
+            let baseProgress = 0.15 + 0.80 * (Double(index) / Double(max(1, chunks.count)))
+            progress = baseProgress
+            onProgress?(baseProgress, chunkHeader)
+
+            let rawOut: String
+            if useDiff {
+                let sys = CorrectionPromptBuilder.diffPatchSystemPrompt(vocabularySection: vocabSection)
+                let user = "请检查以下转写并只输出需要修正的 JSON 数组（无需修改输出 []）：\n\n\(chunk)"
+                rawOut = try await appleFMEngine.generate(
+                    systemInstruction: sys,
+                    userPrompt: user,
+                    temperature: 0.0,
+                    maxResponseTokens: 320
+                )
+            } else {
+                let sys = CorrectionPromptBuilder.systemPrompt(
+                    for: mode,
+                    customInstruction: customPrompt?.instruction,
+                    vocabularySection: vocabSection
+                )
+                let user = "请处理以下语音转写文本（直接输出结果）：\n\n\(chunk)"
+                rawOut = try await appleFMEngine.generate(
+                    systemInstruction: sys,
+                    userPrompt: user,
+                    temperature: (mode == .lightFix && customPrompt == nil) ? 0.0 : 0.15,
+                    maxResponseTokens: min(1400, max(256, Int(Double(chunk.count) * 1.6)))
+                )
+            }
+
+            let candidateRaw: String
+            if useDiff {
+                let patchResult = TranscriptDiffApplier.apply(rawModelOutput: rawOut, to: chunk)
+                candidateRaw = patchResult.parsedValidJSON ? patchResult.text : chunk
+            } else {
+                candidateRaw = CorrectionOutputSanitizer.sanitize(rawOut, fallbackOriginal: chunk)
+            }
+
+            let baseline = vocabulary?.applyDeterministicReplacements(to: chunk) ?? chunk
+            let candidate = vocabulary?.applyDeterministicReplacements(to: candidateRaw) ?? candidateRaw
+            let decision = CorrectionGuard.evaluate(
+                original: baseline,
+                corrected: candidate,
+                mode: mode,
+                isCustomPrompt: customPrompt != nil,
+                preferredTerms: vocabulary?.activeTerms ?? []
+            )
+            for notice in decision.notices {
+                guardNotices.append(chunks.count > 1 ? "第 \(index + 1) 段：\(notice)" : notice)
+            }
+            correctedChunks.append(decision.text)
+            streamingPreview = Self.previewTail(decision.text)
         }
+
+        var finalOutput = correctedChunks.joined(separator: "\n\n")
+        if let vocabulary {
+            finalOutput = vocabulary.applyDeterministicReplacements(to: finalOutput)
+        }
+
+        let elapsed = Date().timeIntervalSince(startedAt)
+        progress = 1.0
+        onProgress?(1.0, "修正完成")
+
+        return CorrectionResult(
+            correctedText: finalOutput,
+            mode: mode,
+            customPromptName: customPrompt?.name,
+            modelID: "apple.foundation-models",
+            modelDisplayName: "Apple 端侧智能",
+            elapsedSeconds: elapsed,
+            completedAt: Date(),
+            guardNotices: guardNotices
+        )
+    }
+
+    private func correctWithLocalQwen(
+        trimmed: String,
+        mode: CorrectionMode,
+        model: LLMModelSpec,
+        modelURL: URL,
+        customPrompt: CustomPrompt?,
+        vocabulary: CustomVocabularyStore?,
+        startedAt: Date,
+        onProgress: ((Double, String) -> Void)?
+    ) async throws -> CorrectionResult {
+        statusMessage = "正在加载本地大模型 \(model.shortName)…"
+        onProgress?(0.05, statusMessage)
+
+        let engine = llmEngine
+        try await runInForeground(resumeMessage: "正在加载本地大模型 \(model.shortName)…") {
+            try await engine.loadModel(at: modelURL, contextSize: model.contextSize)
+        }
+
+        let preview = LLMPreviewSession()
+        defer { preview.close() }
+
+        let useDiff = TranscriptDiffApplier.shouldUseDiffPatch(text: trimmed, mode: mode, customPrompt: customPrompt)
+        // Diff-patch outputs tiny JSON arrays so larger chunks fit comfortably inside n_ctx=2048.
+        let chunkLimit = useDiff ? 750 : 550
+        let chunks = TranscriptChunker.chunkText(trimmed, maxCharacters: chunkLimit)
+        var correctedChunks: [String] = []
+        var guardNotices: [String] = []
+        let vocabSection = vocabulary?.llmPromptSection
+
+        for (index, chunk) in chunks.enumerated() {
+            try Task.checkCancellation()
+            let styleTitle = customPrompt?.name ?? mode.titleZH
+            let chunkHeader = chunks.count > 1
+                ? "正在本地 AI \(styleTitle)（第 \(index + 1)/\(chunks.count) 段）…"
+                : "正在本地 AI \(styleTitle)…"
+            statusMessage = chunkHeader
+            let baseProgress = 0.15 + 0.80 * (Double(index) / Double(max(1, chunks.count)))
+            progress = baseProgress
+            onProgress?(baseProgress, chunkHeader)
+
+            let candidateRaw: String
+            if useDiff {
+                let diffPrompt = CorrectionPromptBuilder.buildDiffPatchChatMLPrompt(
+                    rawText: chunk,
+                    usesQwen3NoThink: model.usesQwen3NoThink,
+                    vocabularySection: vocabSection
+                )
+                let rawPatch = try await runInForeground(resumeMessage: chunkHeader) {
+                    try await engine.generate(
+                        prompt: diffPrompt,
+                        maxTokens: 256,
+                        temperature: 0.0,
+                        topP: 0.9,
+                        stopStrings: ["<|im_end|>", "<|endoftext|>", "<|im_start|>"]
+                    )
+                }
+                let patchResult = TranscriptDiffApplier.apply(rawModelOutput: rawPatch, to: chunk)
+                if patchResult.parsedValidJSON {
+                    candidateRaw = patchResult.text
+                } else {
+                    // Safe fallback: preserve original if patch JSON was malformed.
+                    candidateRaw = chunk
+                }
+            } else {
+                let prompt = CorrectionPromptBuilder.buildChatMLPrompt(
+                    rawText: chunk,
+                    mode: mode,
+                    usesQwen3NoThink: model.usesQwen3NoThink,
+                    customInstruction: customPrompt?.instruction,
+                    vocabularySection: vocabSection
+                )
+                let maxTokens = min(1200, max(256, Int(Double(chunk.count) * 1.8)))
+                // Greedy (temperature = 0) for deterministic correction; low temperature for creative styles.
+                let temp: Float = (mode == .lightFix && customPrompt == nil) ? 0.0 : 0.12
+
+                let rawGenerated = try await runInForeground(resumeMessage: chunkHeader) {
+                    try await engine.generate(
+                        prompt: prompt,
+                        maxTokens: maxTokens,
+                        temperature: temp,
+                        topP: 0.9,
+                        stopStrings: ["<|im_end|>", "<|endoftext|>", "<|im_start|>"]
+                    ) { partial in
+                        guard preview.shouldPublishStreamingUpdate() else { return }
+                        let cleanedPartial = CorrectionOutputSanitizer.sanitize(partial, fallbackOriginal: chunk)
+                        let tail = Self.previewTail(cleanedPartial)
+                        Task { @MainActor in
+                            guard preview.isOpen else { return }
+                            self.streamingPreview = tail
+                        }
+                    }
+                }
+                candidateRaw = CorrectionOutputSanitizer.sanitize(rawGenerated, fallbackOriginal: chunk)
+            }
+
+            let baseline = vocabulary?.applyDeterministicReplacements(to: chunk) ?? chunk
+            let candidate = vocabulary?.applyDeterministicReplacements(to: candidateRaw) ?? candidateRaw
+            let decision = CorrectionGuard.evaluate(
+                original: baseline,
+                corrected: candidate,
+                mode: mode,
+                isCustomPrompt: customPrompt != nil,
+                preferredTerms: vocabulary?.activeTerms ?? []
+            )
+            for notice in decision.notices {
+                guardNotices.append(chunks.count > 1 ? "第 \(index + 1) 段：\(notice)" : notice)
+            }
+            correctedChunks.append(decision.text)
+            streamingPreview = Self.previewTail(decision.text)
+        }
+
+        var finalOutput = correctedChunks.joined(separator: "\n\n")
+        if let vocabulary {
+            finalOutput = vocabulary.applyDeterministicReplacements(to: finalOutput)
+        }
+
+        let elapsed = Date().timeIntervalSince(startedAt)
+        progress = 1.0
+        onProgress?(1.0, "修正完成")
 
         return CorrectionResult(
             correctedText: finalOutput,
@@ -547,6 +1158,8 @@ public final class TranscriptCorrectionService {
             guardNotices: guardNotices
         )
     }
+
+    // MARK: - Summarize (3-Tier Fast Routing)
 
     public func summarize(
         text: String,
@@ -570,8 +1183,6 @@ public final class TranscriptCorrectionService {
         isDeferredUntilForeground = false
         streamingPreview = ""
         progress = 0.08
-        statusMessage = "正在加载本地大模型 \(model.shortName)…"
-        onProgress?(0.08, statusMessage)
 
         let lease = BackgroundTaskLease(name: "TinyScribe.LLMSummary")
         correctionLease = lease
@@ -583,62 +1194,136 @@ public final class TranscriptCorrectionService {
             isDeferredUntilForeground = false
         }
 
-        let engine = llmEngine
-        try await runInForeground(resumeMessage: "正在加载本地大模型 \(model.shortName)…") {
-            try await engine.loadModel(at: modelURL, contextSize: model.contextSize)
-        }
-
-        let preview = LLMPreviewSession()
-        defer { preview.close() }
-
-        // Fit within local context budget while preserving start + end context for very long transcripts.
+        // Fit within mobile context budget while preserving start + end context for very long transcripts.
         let clippedInput: String
-        if trimmed.count > 2200 {
-            let head = String(trimmed.prefix(1500))
-            let tail = String(trimmed.suffix(650))
+        if trimmed.count > 1800 {
+            let head = String(trimmed.prefix(1200))
+            let tail = String(trimmed.suffix(550))
             clippedInput = head + "\n…（中间部分已省略）…\n" + tail
         } else {
             clippedInput = trimmed
         }
 
-        statusMessage = "正在生成本地 AI 摘要与待办…"
-        progress = 0.35
-        onProgress?(0.35, statusMessage)
-
-        let prompt = CorrectionPromptBuilder.buildSummaryChatMLPrompt(
-            text: clippedInput,
-            usesQwen3NoThink: model.usesQwen3NoThink
+        let cloudConfig = CloudLLMSettingsStore.load()
+        let appleReady = AppleFoundationModelsEngine.isAvailable
+        let localReady = FileManager.default.fileExists(atPath: modelURL.path)
+        let chain = AIEngineRouter.resolveChain(
+            preference: enginePreference,
+            cloudReady: cloudConfig.isReady,
+            appleAvailable: appleReady,
+            localAvailable: localReady || enginePreference == .localQwen || enginePreference == .autoFast
         )
 
-        let raw = try await runInForeground(resumeMessage: "正在生成本地 AI 摘要与待办…") {
-            try await engine.generate(
-                prompt: prompt,
-                maxTokens: 700,
-                temperature: 0.2,
-                topP: 0.9,
-                stopStrings: ["<|im_end|>", "<|endoftext|>", "<|im_start|>"]
-            ) { partial in
-                guard preview.shouldPublishStreamingUpdate() else { return }
-                let cleaned = Self.previewTail(CorrectionOutputSanitizer.sanitize(partial, fallbackOriginal: ""))
-                Task { @MainActor in
-                    guard preview.isOpen else { return }
-                    self.streamingPreview = cleaned
+        var lastError: Error?
+        for backend in chain {
+            try Task.checkCancellation()
+            do {
+                switch backend {
+                case .cloudBYOK:
+                    statusMessage = "正在云端生成摘要与待办…"
+                    progress = 0.35
+                    onProgress?(0.35, statusMessage)
+                    let raw = try await cloudEngine.generate(
+                        systemPrompt: CorrectionPromptBuilder.summarySystemPrompt,
+                        userPrompt: "请为以下语音转写生成摘要与待办：\n\n\(clippedInput)",
+                        temperature: 0.2,
+                        maxTokens: 700,
+                        config: cloudConfig
+                    )
+                    let cleaned = CorrectionOutputSanitizer.sanitize(raw, fallbackOriginal: raw)
+                    progress = 1.0
+                    onProgress?(1.0, "摘要生成完成")
+                    return SummaryResult(
+                        summaryText: cleaned,
+                        modelID: "cloud:\(cloudConfig.modelName)",
+                        modelDisplayName: "\(cloudConfig.provider.displayNameZH) · \(cloudConfig.modelName)",
+                        elapsedSeconds: Date().timeIntervalSince(startedAt),
+                        completedAt: Date()
+                    )
+
+                case .appleIntelligence:
+                    statusMessage = "正在 Apple 端侧智能生成摘要…"
+                    progress = 0.35
+                    onProgress?(0.35, statusMessage)
+                    let fmClipped = trimmed.count > AppleFoundationModelsEngine.maxChunkCharacters
+                        ? String(trimmed.prefix(AppleFoundationModelsEngine.maxChunkCharacters))
+                        : trimmed
+                    let raw = try await appleFMEngine.generate(
+                        systemInstruction: CorrectionPromptBuilder.summarySystemPrompt,
+                        userPrompt: "请为以下语音转写生成摘要与待办：\n\n\(fmClipped)",
+                        temperature: 0.2,
+                        maxResponseTokens: 700
+                    )
+                    let cleaned = CorrectionOutputSanitizer.sanitize(raw, fallbackOriginal: raw)
+                    progress = 1.0
+                    onProgress?(1.0, "摘要生成完成")
+                    return SummaryResult(
+                        summaryText: cleaned,
+                        modelID: "apple.foundation-models",
+                        modelDisplayName: "Apple 端侧智能",
+                        elapsedSeconds: Date().timeIntervalSince(startedAt),
+                        completedAt: Date()
+                    )
+
+                case .localQwen:
+                    statusMessage = "正在加载本地大模型 \(model.shortName)…"
+                    onProgress?(0.08, statusMessage)
+
+                    let engine = llmEngine
+                    try await runInForeground(resumeMessage: "正在加载本地大模型 \(model.shortName)…") {
+                        try await engine.loadModel(at: modelURL, contextSize: model.contextSize)
+                    }
+
+                    let preview = LLMPreviewSession()
+                    defer { preview.close() }
+
+                    statusMessage = "正在生成本地 AI 摘要与待办…"
+                    progress = 0.35
+                    onProgress?(0.35, statusMessage)
+
+                    let prompt = CorrectionPromptBuilder.buildSummaryChatMLPrompt(
+                        text: clippedInput,
+                        usesQwen3NoThink: model.usesQwen3NoThink
+                    )
+
+                    let raw = try await runInForeground(resumeMessage: "正在生成本地 AI 摘要与待办…") {
+                        try await engine.generate(
+                            prompt: prompt,
+                            maxTokens: 600,
+                            temperature: 0.15,
+                            topP: 0.9,
+                            stopStrings: ["<|im_end|>", "<|endoftext|>", "<|im_start|>"]
+                        ) { partial in
+                            guard preview.shouldPublishStreamingUpdate() else { return }
+                            let cleaned = Self.previewTail(CorrectionOutputSanitizer.sanitize(partial, fallbackOriginal: ""))
+                            Task { @MainActor in
+                                guard preview.isOpen else { return }
+                                self.streamingPreview = cleaned
+                            }
+                        }
+                    }
+
+                    let cleaned = CorrectionOutputSanitizer.sanitize(raw, fallbackOriginal: raw)
+                    progress = 1.0
+                    onProgress?(1.0, "摘要生成完成")
+
+                    return SummaryResult(
+                        summaryText: cleaned,
+                        modelID: model.id,
+                        modelDisplayName: model.shortName,
+                        elapsedSeconds: Date().timeIntervalSince(startedAt),
+                        completedAt: Date()
+                    )
                 }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+                correctionLogger.warning("Summary backend \(backend.rawValue, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
             }
         }
 
-        let cleaned = CorrectionOutputSanitizer.sanitize(raw, fallbackOriginal: raw)
-        let elapsed = Date().timeIntervalSince(startedAt)
-        progress = 1.0
-        onProgress?(1.0, "摘要生成完成")
-
-        return SummaryResult(
-            summaryText: cleaned,
-            modelID: model.id,
-            modelDisplayName: model.shortName,
-            elapsedSeconds: elapsed,
-            completedAt: Date()
-        )
+        throw lastError ?? LocalLLMError.notLoaded
     }
 }
 

@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import os
 import llama
 
 public enum LocalLLMError: LocalizedError {
@@ -35,6 +36,8 @@ private let llamaBackendOnce: Void = {
     llama_log_set({ _, _, _ in }, nil)
     llama_backend_init()
 }()
+
+private let llmPerfLogger = Logger(subsystem: "com.doctoroyy.tinyscribe", category: "LocalLLMEngine")
 
 /// Owns the llama.cpp model/context pointers. Every method must run on `LLMInferenceQueue`,
 /// which serializes access, so the storage is safe to share across the actor boundary.
@@ -75,8 +78,8 @@ final class LLMModelStorage: @unchecked Sendable {
 }
 
 /// Thread-safe on-device LLM inference actor backed by llama.cpp (Metal on device, CPU on Simulator).
-/// All heavy synchronous llama.cpp work is dispatched to a dedicated serial utility-QoS queue so the
-/// Swift concurrency cooperative pool and the main thread stay responsive.
+/// All heavy synchronous llama.cpp work is dispatched to a dedicated serial user-initiated queue so
+/// inference runs on P-cores while keeping the Swift cooperative pool and main thread responsive.
 public actor LocalLLMEngine {
     private let storage = LLMModelStorage()
 
@@ -107,7 +110,12 @@ public actor LocalLLMEngine {
         }
     }
 
-    public func loadModel(at url: URL, contextSize: UInt32 = 3072) async throws {
+    /// Best-effort warm-up that preloads the local model in advance without surfacing errors.
+    public func prewarm(at url: URL, contextSize: UInt32 = LLMRuntimeConfig.maxContextSize) async {
+        try? await loadModel(at: url, contextSize: contextSize)
+    }
+
+    public func loadModel(at url: URL, contextSize: UInt32 = LLMRuntimeConfig.maxContextSize) async throws {
         let storage = self.storage
         let token = LLMCancellationToken()
         try await withTaskCancellationHandler {
@@ -142,6 +150,8 @@ public actor LocalLLMEngine {
         guard FileManager.default.fileExists(atPath: path) else {
             throw LocalLLMError.modelFileMissing(url.lastPathComponent)
         }
+
+        let loadStart = CFAbsoluteTimeGetCurrent()
 
         var modelParams = llama_model_default_params()
         #if targetEnvironment(simulator)
@@ -181,11 +191,18 @@ public actor LocalLLMEngine {
         ctxParams.n_ctx = resolvedContext
         ctxParams.n_batch = LLMRuntimeConfig.batchSize
         ctxParams.n_ubatch = LLMRuntimeConfig.microBatchSize
+        ctxParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO
         let threads = Int32(LLMRuntimeConfig.recommendedThreadCount(
             processorCount: ProcessInfo.processInfo.activeProcessorCount
         ))
         ctxParams.n_threads = threads
         ctxParams.n_threads_batch = threads
+
+        // Quantize KV cache to Q8_0 on device to cut KV memory by ~50% and reduce OOM unloads.
+        #if !targetEnvironment(simulator)
+        ctxParams.type_k = GGML_TYPE_Q8_0
+        ctxParams.type_v = GGML_TYPE_Q8_0
+        #endif
 
         // Abort CPU graph execution promptly when the user cancels (Metal checks happen between submissions).
         let active = storage.activeCancellation
@@ -195,7 +212,14 @@ public actor LocalLLMEngine {
         }
         ctxParams.abort_callback_data = Unmanaged.passUnretained(active).toOpaque()
 
-        guard let loadedContext = llama_init_from_model(loadedModel, ctxParams) else {
+        var loadedContext = llama_init_from_model(loadedModel, ctxParams)
+        if loadedContext == nil {
+            // Safe fallback to default F16 KV cache if a model/backend rejects Q8_0 KV.
+            ctxParams.type_k = GGML_TYPE_F16
+            ctxParams.type_v = GGML_TYPE_F16
+            loadedContext = llama_init_from_model(loadedModel, ctxParams)
+        }
+        guard let loadedContext else {
             llama_model_free(loadedModel)
             throw LocalLLMError.contextInitFailed
         }
@@ -204,6 +228,9 @@ public actor LocalLLMEngine {
         storage.context = loadedContext
         storage.loadedModelPath = path
         storage.loadedContextSize = resolvedContext
+
+        let loadMs = Int((CFAbsoluteTimeGetCurrent() - loadStart) * 1000)
+        llmPerfLogger.info("Loaded \(url.lastPathComponent, privacy: .public) n_ctx=\(resolvedContext) in \(loadMs)ms")
     }
 
     /// Returns false if unloading was postponed because the app is in the background.
@@ -224,7 +251,7 @@ public actor LocalLLMEngine {
     public func generate(
         prompt: String,
         maxTokens: Int = 768,
-        temperature: Float = 0.15,
+        temperature: Float = 0.0,
         topP: Float = 0.9,
         stopStrings: [String] = ["<|im_end|>", "<|endoftext|>", "<|im_start|>"],
         onPartialText: (@Sendable (String) -> Void)? = nil
@@ -301,8 +328,10 @@ public actor LocalLLMEngine {
             ? Array(promptTokens.suffix(maxPromptTokens))
             : promptTokens
 
-        // Prefill prompt in small slices so cancellation and the UI get a chance between GPU submissions.
-        let sliceSize = max(16, min(LLMRuntimeConfig.prefillSliceTokens, Int(llama_n_batch(ctx))))
+        let prefillStart = CFAbsoluteTimeGetCurrent()
+
+        // Prefill prompt in large slices (512 tokens) without per-slice GPU sync or sched_yield stalls.
+        let sliceSize = max(64, min(LLMRuntimeConfig.prefillSliceTokens, Int(llama_n_batch(ctx))))
         var offset = 0
         while offset < effectivePrompt.count {
             try checkStop(storage, token)
@@ -311,9 +340,7 @@ public actor LocalLLMEngine {
             let decodeStatus: Int32 = try gate.perform {
                 chunk.withUnsafeMutableBufferPointer { buf in
                     let batch = llama_batch_get_one(buf.baseAddress, Int32(buf.count))
-                    let result = llama_decode(ctx, batch)
-                    llama_synchronize(ctx)
-                    return result
+                    return llama_decode(ctx, batch)
                 }
             }
             if decodeStatus != 0 {
@@ -321,10 +348,11 @@ public actor LocalLLMEngine {
                 throw LocalLLMError.decodeFailed(decodeStatus)
             }
             offset = end
-            sched_yield()
         }
 
-        // Configure deterministic-leaning sampler chain for faithful ASR correction
+        let decodeStart = CFAbsoluteTimeGetCurrent()
+
+        // Fast greedy path for deterministic correction/patch tasks; low-temp sampling only for creative modes.
         let chainParams = llama_sampler_chain_default_params()
         guard let sampler = llama_sampler_chain_init(chainParams) else {
             throw LocalLLMError.contextInitFailed
@@ -346,6 +374,7 @@ public actor LocalLLMEngine {
 
         var pendingBytes: [UInt8] = []
         var output = ""
+        var generatedTokens = 0
 
         for step in 0..<tokenLimit {
             try checkStop(storage, token)
@@ -355,6 +384,7 @@ public actor LocalLLMEngine {
                 break
             }
             llama_sampler_accept(sampler, nextToken)
+            generatedTokens += 1
 
             let pieceBytes = tokenToBytes(nextToken, vocab: vocab)
             pendingBytes.append(contentsOf: pieceBytes)
@@ -381,9 +411,7 @@ public actor LocalLLMEngine {
             let stepStatus: Int32 = try gate.perform {
                 single.withUnsafeMutableBufferPointer { buf in
                     let batch = llama_batch_get_one(buf.baseAddress, 1)
-                    let result = llama_decode(ctx, batch)
-                    llama_synchronize(ctx)
-                    return result
+                    return llama_decode(ctx, batch)
                 }
             }
             if stepStatus != 0 {
@@ -392,12 +420,23 @@ public actor LocalLLMEngine {
             }
 
             if step % LLMRuntimeConfig.yieldEveryTokens == LLMRuntimeConfig.yieldEveryTokens - 1 {
-                // Brief pause lets the compositor and main thread get GPU/CPU time between bursts.
-                Thread.sleep(forTimeInterval: 0.004)
+                sched_yield()
             }
         }
 
         try token.checkCancellation()
+
+        // Ensure Metal command buffers settle cleanly before returning.
+        try? gate.perform {
+            llama_synchronize(ctx)
+        }
+
+        let finishTime = CFAbsoluteTimeGetCurrent()
+        let prefillSecs = max(0.0001, decodeStart - prefillStart)
+        let decodeSecs = max(0.0001, finishTime - decodeStart)
+        let prefillTps = Double(effectivePrompt.count) / prefillSecs
+        let decodeTps = Double(generatedTokens) / decodeSecs
+        llmPerfLogger.info("LLM perf: prefill=\(effectivePrompt.count)tok (\(Int(prefillTps)) tok/s), decode=\(generatedTokens)tok (\(String(format: "%.1f", decodeTps)) tok/s)")
 
         if !pendingBytes.isEmpty {
             let tail = String(decoding: pendingBytes, as: UTF8.self)
@@ -418,17 +457,14 @@ public actor LocalLLMEngine {
         addSpecial: Bool,
         parseSpecial: Bool
     ) throws -> [llama_token] {
-        let utf8 = Array(text.utf8)
-        let cLen = Int32(utf8.count)
-        let initialCap = max(32, utf8.count + 16)
-        var tokens = [llama_token](repeating: 0, count: initialCap)
-
+        let utf8Count = text.utf8.count
+        var tokens = [llama_token](repeating: 0, count: max(16, utf8Count + 8))
+        let cLen = Int32(utf8Count)
         let count: Int32 = text.withCString { cStr in
             tokens.withUnsafeMutableBufferPointer { buf in
                 llama_tokenize(vocab, cStr, cLen, buf.baseAddress, Int32(buf.count), addSpecial, parseSpecial)
             }
         }
-
         if count < 0 {
             let needed = Int(-count)
             tokens = [llama_token](repeating: 0, count: needed)

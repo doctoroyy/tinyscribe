@@ -4,21 +4,21 @@ import os
 
 // MARK: - Runtime tuning
 
-/// Tunable limits that keep on-device llama.cpp inference from starving the UI.
+/// Tunable limits that maximize on-device llama.cpp throughput while keeping the UI responsive.
 public enum LLMRuntimeConfig {
-    /// Upper bound for the llama.cpp context. Correction chunks (~550 chars) and the clipped
-    /// summary input (<= 2200 chars) plus prompts fit comfortably; larger contexts only grow the KV cache.
-    public static let maxContextSize: UInt32 = 3072
-    /// Logical prefill batch. Smaller batches shorten each GPU submission so CoreAnimation can interleave.
-    public static let batchSize: UInt32 = 256
+    /// Upper bound for the llama.cpp context. 2048 fits correction chunks, diff patches, and
+    /// clipped summaries comfortably while cutting KV cache memory vs 3072.
+    public static let maxContextSize: UInt32 = 2048
+    /// Logical prefill batch. Larger batches saturate Metal GPU parallelism during prompt prefill.
+    public static let batchSize: UInt32 = 1024
     /// Physical micro-batch.
-    public static let microBatchSize: UInt32 = 128
+    public static let microBatchSize: UInt32 = 512
     /// Prefill is submitted in slices no larger than this, checking cancellation between slices.
-    public static let prefillSliceTokens: Int = 128
-    /// Yield the CPU briefly every N generated tokens.
-    public static let yieldEveryTokens: Int = 4
+    public static let prefillSliceTokens: Int = 512
+    /// Cooperative yield cadence during decode (no Thread.sleep).
+    public static let yieldEveryTokens: Int = 16
     /// Minimum spacing between streaming UI updates pushed to the main actor.
-    public static let uiUpdateInterval: TimeInterval = 0.35
+    public static let uiUpdateInterval: TimeInterval = 0.25
 
     /// Threads handed to llama.cpp. Always leaves at least two cores (or half the cores on tiny devices)
     /// for the main thread and the system compositor, and never uses more than 4.
@@ -38,12 +38,12 @@ public enum LLMRuntimeConfig {
 
 // MARK: - Dedicated inference queue
 
-/// Serial, low-priority queue that owns every synchronous llama.cpp call.
-/// Running these on the Swift cooperative thread pool would block the limited pool threads and starve UI work.
+/// Serial, user-initiated queue that owns every synchronous llama.cpp call on performance cores (P-cores).
+/// Running these on a dedicated serial queue keeps the Swift cooperative thread pool and main thread responsive.
 public enum LLMInferenceQueue {
     public static let queue = DispatchQueue(
         label: "com.doctoroyy.tinyscribe.llm",
-        qos: .utility
+        qos: .userInitiated
     )
 
     private static let queueKey = DispatchSpecificKey<UInt8>()
@@ -61,8 +61,8 @@ public enum LLMInferenceQueue {
         _ = registerOnce
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
             queue.async {
-                // Keep llama.cpp worker threads at utility priority as well.
-                pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0)
+                // Keep llama.cpp worker threads on performance cores (P-cores).
+                pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0)
                 do {
                     continuation.resume(returning: try body())
                 } catch {
