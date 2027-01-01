@@ -214,7 +214,7 @@ struct TSPaperCardModifier: ViewModifier {
     var cornerRadius: CGFloat = TSTheme.radiusMedium
     var padding: CGFloat = TSTheme.cardPadding
 
-    @Environment(.colorScheme) private var scheme
+    @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
         content
@@ -278,7 +278,7 @@ extension View {
 }
 
 private struct TSFloatingShadowModifier: ViewModifier {
-    @Environment(.colorScheme) private var scheme
+    @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
         content.shadow(
@@ -327,7 +327,7 @@ struct TSGradientButtonStyle: ButtonStyle {
         return String(reflecting: gradient) == String(reflecting: TSTheme.recordGradient) ? TSTheme.record : TSTheme.accent
     }
 
-    @Environment(.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
