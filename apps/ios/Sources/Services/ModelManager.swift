@@ -104,15 +104,37 @@ public final class ModelManager {
     }
 
     public var currentContextBias: ContextBiasing {
-        ContextBiasing(title: contextBiasTitle, description: contextBiasNotes, caption: "", score: 1.5)
+        let cleanTitle = CustomVocabularyStore.sanitizeBiasNotesForTinyASR(contextBiasTitle)
+        let cleanNotes = CustomVocabularyStore.sanitizeBiasNotesForTinyASR(contextBiasNotes)
+        return ContextBiasing(title: cleanTitle, description: cleanNotes, caption: "", score: 1.5)
     }
 
     public func contextBias(incorporating vocabulary: CustomVocabularyStore?, isPro: Bool) -> ContextBiasing {
-        guard isPro, let vocab = vocabulary else { return currentContextBias }
+        let cleanTitle = CustomVocabularyStore.sanitizeBiasNotesForTinyASR(contextBiasTitle)
+        let cleanNotes = CustomVocabularyStore.sanitizeBiasNotesForTinyASR(contextBiasNotes)
+        guard isPro, let vocab = vocabulary else {
+            return ContextBiasing(title: cleanTitle, description: cleanNotes, caption: "", score: 1.5)
+        }
         let biasTerms = vocab.asrBiasString
-        guard !biasTerms.isEmpty else { return currentContextBias }
-        let mergedNotes = contextBiasNotes.isEmpty ? biasTerms : "\(contextBiasNotes)、\(biasTerms)"
-        return ContextBiasing(title: contextBiasTitle, description: mergedNotes, caption: "", score: 1.8)
+        guard !biasTerms.isEmpty else {
+            return ContextBiasing(title: cleanTitle, description: cleanNotes, caption: "", score: 1.5)
+        }
+        let mergedNotes = cleanNotes.isEmpty ? biasTerms : "\(cleanNotes) \(biasTerms)"
+        return ContextBiasing(title: cleanTitle, description: mergedNotes, caption: "", score: 1.8)
+    }
+
+    /// Returns a clean deduplicated hotwords array suitable for Apple SpeechAnalyzer `contextualStrings`.
+    public func hotwordsList(incorporating vocabulary: CustomVocabularyStore?, isPro: Bool) -> [String] {
+        var combined: [String] = []
+        if isPro, let vocab = vocabulary {
+            combined.append(contentsOf: vocab.termsList)
+        }
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "、,，;；|/"))
+        let titleTerms = contextBiasTitle.components(separatedBy: separators).filter { !$0.isEmpty }
+        let noteTerms = contextBiasNotes.components(separatedBy: separators).filter { !$0.isEmpty }
+        combined.append(contentsOf: titleTerms)
+        combined.append(contentsOf: noteTerms)
+        return AppleSpeechTranscriberService.cleanHotwords(combined)
     }
 
     public func localURL(for fileName: String) -> URL {

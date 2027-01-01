@@ -6,6 +6,31 @@ public struct DecodedAudioResult: Sendable {
     public let durationSeconds: Double
 }
 
+public struct ImportedAudioTranscription: Sendable, Equatable {
+    public let words: [TimedWord]
+    public let segments: [TranscriptSegment]
+    public let fullText: String
+    public let durationSeconds: Double
+    public let asrEngine: String
+    public let elapsedSeconds: Double
+
+    public init(
+        words: [TimedWord],
+        segments: [TranscriptSegment],
+        fullText: String,
+        durationSeconds: Double,
+        asrEngine: String,
+        elapsedSeconds: Double
+    ) {
+        self.words = words
+        self.segments = segments
+        self.fullText = fullText
+        self.durationSeconds = durationSeconds
+        self.asrEngine = asrEngine
+        self.elapsedSeconds = elapsedSeconds
+    }
+}
+
 public enum AudioImportError: LocalizedError {
     case noAudioTrack
     case readerFailed(String)
@@ -79,6 +104,75 @@ public enum AudioFileImporter {
             throw AudioImportError.emptyAudio
         }
         return DecodedAudioResult(samples16k: samples, durationSeconds: Double(samples.count) / 16_000.0)
+    }
+
+    /// 双通道离线音频转写：
+    /// 若开启且支持 Apple 端侧高精度语音识别，优先直接用 `AppleSpeechTranscriberService` 整段转写；
+    /// 失败、返回空文本或未启用时，无缝回退到 TinyASR 离线解码流水线。
+    public static func transcribeAudioFile(
+        url: URL,
+        languageCode: String,
+        hotwords: [String] = [],
+        preferAppleSpeech: Bool? = nil,
+        appleTranscriber: ((URL, String, [String]) async throws -> AppleTranscriptionResult)? = nil,
+        tinyASRFallback: () async throws -> (words: [TimedWord], durationSeconds: Double)
+    ) async throws -> ImportedAudioTranscription {
+        let start = Date()
+        let shouldUseApple: Bool
+        if let preferAppleSpeech {
+            shouldUseApple = preferAppleSpeech
+        } else {
+            shouldUseApple = await MainActor.run { AppleSpeechTranscriberService.isEnabledAndSupported }
+        }
+
+        if shouldUseApple {
+            do {
+                let result: AppleTranscriptionResult
+                if let appleTranscriber {
+                    result = try await appleTranscriber(url, languageCode, hotwords)
+                } else {
+                    result = try await AppleSpeechTranscriberService.shared.transcribeAudioFile(
+                        at: url,
+                        language: languageCode,
+                        hotwords: hotwords
+                    )
+                }
+                let trimmed = result.fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    let assetDuration = (try? await AVURLAsset(url: url).load(.duration).seconds) ?? 0
+                    let safeDuration = (assetDuration.isFinite && assetDuration > 0)
+                        ? assetDuration
+                        : (result.words.last?.end ?? 0)
+                    let segments = result.segments.isEmpty
+                        ? WordAssembler.buildSegments(from: result.words)
+                        : result.segments
+                    return ImportedAudioTranscription(
+                        words: result.words,
+                        segments: segments,
+                        fullText: trimmed,
+                        durationSeconds: safeDuration,
+                        asrEngine: result.asrEngine,
+                        elapsedSeconds: result.elapsedSeconds
+                    )
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Apple 引擎不可用或失败时静默回退到 TinyASR 离线转写流水线。
+            }
+        }
+
+        let fallback = try await tinyASRFallback()
+        let fullText = WordAssembler.assembleText(from: fallback.words)
+        let segments = WordAssembler.buildSegments(from: fallback.words)
+        return ImportedAudioTranscription(
+            words: fallback.words,
+            segments: segments,
+            fullText: fullText,
+            durationSeconds: fallback.durationSeconds,
+            asrEngine: AppleSpeechTranscriberService.tinyASREngineID,
+            elapsedSeconds: Date().timeIntervalSince(start)
+        )
     }
 
     /// Writes a 16kHz mono PCM array to a WAV file (useful for tests and exporting audio).

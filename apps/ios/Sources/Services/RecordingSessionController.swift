@@ -39,6 +39,8 @@ final class RecordingSessionController {
     private(set) var partialWords: [TimedWord] = []
     /// 正在后台进行 AI 整理的记录 ID 集合（供首页卡片与详情页实时展示「整理中」状态）。
     private(set) var backgroundCorrectionIDs: Set<UUID> = []
+    /// 正在后台进行 Apple 高精度语音精转的记录 ID 集合。
+    private(set) var backgroundRefinementIDs: Set<UUID> = []
     var errorMessage: String?
     /// 非错误的轻提示（例如「录音太短，未保存」）。
     var noticeMessage: String?
@@ -65,6 +67,7 @@ final class RecordingSessionController {
     @ObservationIgnored private var recordingClock = RecordingClock()
     @ObservationIgnored private var prepareGeneration = 0
     @ObservationIgnored private var backgroundCorrectionTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var backgroundRefinementTasks: [UUID: Task<Void, Never>] = [:]
 
     static let levelCapacity = 90
 
@@ -336,15 +339,18 @@ final class RecordingSessionController {
         df.dateFormat = "MM-dd HH:mm"
         let title = "录音 \(df.string(from: now))"
 
+        let savedAudioURL = currentRecordingURL
+        let langCode = modelManager.selectedLanguageCode
         let record = TranscriptRecord(
             title: title,
             createdAt: now,
             updatedAt: now,
             duration: max(elapsedSeconds, finalWords.last?.end ?? 0),
-            languageCode: modelManager.selectedLanguageCode,
+            languageCode: langCode,
             sourceType: .microphone,
             audioFileName: currentRecordingFileName,
-            words: finalWords
+            words: finalWords,
+            asrEngine: AppleSpeechTranscriberService.tinyASREngineID
         )
         transcriptStore.save(record)
         currentRecordingFileName = nil
@@ -355,17 +361,21 @@ final class RecordingSessionController {
         publish(.saved(record.id))
         isStagePresented = false
 
-        if modelManager.autoCorrectionEnabled,
-           !assembled.isEmpty,
-           let llm = modelManager.activeLLMModel,
-           let llmURL = modelManager.activeLLMModelURL {
-            if entitlementManager.hasAccess(to: .unlimitedCorrections) {
-                leaseHandedOff = true
-                startBackgroundCorrection(record: record, text: assembled, model: llm, modelURL: llmURL, lease: saveLease)
-            } else {
-                noticeMessage = "原始转写已保存。今日免费本地 AI 修正次数（\(entitlementManager.quotaTracker.dailyLimit) 次）已用完，升级 Pro 可无限次修正。"
-            }
+        if AppleSpeechTranscriberService.isEnabledAndSupported,
+           let audioURL = savedAudioURL,
+           FileManager.default.fileExists(atPath: audioURL.path) {
+            leaseHandedOff = true
+            startBackgroundRefinement(
+                record: record,
+                audioURL: audioURL,
+                languageCode: langCode,
+                fallbackAssembledText: assembled,
+                lease: saveLease
+            )
+            return
         }
+
+        scheduleAutoCorrectionIfNeeded(record: record, text: assembled, lease: saveLease, leaseHandedOff: &leaseHandedOff)
     }
 
     /// 丢弃当前录音：停止采集，删除临时音频，不生成记录。
@@ -390,6 +400,17 @@ final class RecordingSessionController {
         backgroundCorrectionTasks[id]?.cancel()
         backgroundCorrectionTasks[id] = nil
         backgroundCorrectionIDs.remove(id)
+    }
+
+    /// 取消某条记录仍在后台进行的 Apple 高精度语音精转。
+    func cancelBackgroundRefinement(for id: UUID) {
+        backgroundRefinementTasks[id]?.cancel()
+        backgroundRefinementTasks[id] = nil
+        backgroundRefinementIDs.remove(id)
+    }
+
+    var isRefiningAudio: Bool {
+        !backgroundRefinementIDs.isEmpty
     }
 
     // MARK: - Private
@@ -448,6 +469,92 @@ final class RecordingSessionController {
     private var activeCustomPrompt: CustomPrompt? {
         guard entitlementManager.isPro, let id = modelManager.selectedCustomPromptID else { return nil }
         return promptStore.prompt(id: id)
+    }
+
+    private func scheduleAutoCorrectionIfNeeded(
+        record: TranscriptRecord,
+        text: String,
+        lease: BackgroundTaskLease,
+        leaseHandedOff: inout Bool
+    ) {
+        guard modelManager.autoCorrectionEnabled,
+              !text.isEmpty,
+              let llm = modelManager.activeLLMModel,
+              let llmURL = modelManager.activeLLMModelURL else {
+            return
+        }
+        if entitlementManager.hasAccess(to: .unlimitedCorrections) {
+            leaseHandedOff = true
+            startBackgroundCorrection(record: record, text: text, model: llm, modelURL: llmURL, lease: lease)
+        } else {
+            noticeMessage = "原始转写已保存。今日免费本地 AI 修正次数（\(entitlementManager.quotaTracker.dailyLimit) 次）已用完，升级 Pro 可无限次修正。"
+        }
+    }
+
+    private func startBackgroundRefinement(
+        record: TranscriptRecord,
+        audioURL: URL,
+        languageCode: String,
+        fallbackAssembledText: String,
+        lease: BackgroundTaskLease
+    ) {
+        let id = record.id
+        let hotwords = modelManager.hotwordsList(incorporating: vocabularyStore, isPro: entitlementManager.isPro)
+        backgroundRefinementIDs.insert(id)
+        noticeMessage = "正在高精度精转…"
+
+        let task = Task { [weak self] in
+            guard let self else {
+                lease.end()
+                return
+            }
+            var forwardedLeaseToCorrection = false
+            defer {
+                self.backgroundRefinementTasks[id] = nil
+                self.backgroundRefinementIDs.remove(id)
+                if self.noticeMessage == "正在高精度精转…" {
+                    self.noticeMessage = nil
+                }
+                if !forwardedLeaseToCorrection {
+                    lease.end()
+                }
+            }
+
+            do {
+                let refined = try await AppleSpeechTranscriberService.shared.transcribeAudioFile(
+                    at: audioURL,
+                    language: languageCode,
+                    hotwords: hotwords
+                )
+                guard !Task.isCancelled else { return }
+                // 遵循 1.5.1 已删除记录防护：若用户在精转期间删除了该记录，绝不写回复活。
+                let latest = self.transcriptStore.records.first(where: { $0.id == id })
+                guard let updated = AppleSpeechTranscriberService.refinedRecord(
+                    original: record,
+                    latest: latest,
+                    result: refined
+                ) else {
+                    return
+                }
+                self.transcriptStore.saveIfPresent(updated)
+            } catch is CancellationError {
+                return
+            } catch {
+                // Apple 高精度精转失败时静默保留 TinyASR 原文（已标记 asrEngine = "tinyasr"），
+                // 并按原有设置决定是否回退执行后台 LLM 自动修正。
+                guard !Task.isCancelled,
+                      self.transcriptStore.records.contains(where: { $0.id == id }) else {
+                    return
+                }
+                self.scheduleAutoCorrectionIfNeeded(
+                    record: record,
+                    text: fallbackAssembledText,
+                    lease: lease,
+                    leaseHandedOff: &forwardedLeaseToCorrection
+                )
+            }
+        }
+        backgroundRefinementTasks[id] = task
     }
 
     private func startBackgroundCorrection(

@@ -65,9 +65,70 @@ public final class CustomVocabularyStore {
             .map { ($0.misrecognized, $0.term) }
     }
 
-    /// Compact string suitable for TinyASR context biasing.
+    /// Pure deduplicated term list suitable for Apple SpeechAnalyzer `contextualStrings`.
+    public var termsList: [String] {
+        activeTerms
+    }
+
+    /// Compact space-separated string suitable for TinyASR context biasing.
+    /// TinyASR splits context tokens on ASCII whitespace, so terms must be space-separated rather than joined with "、".
     public var asrBiasString: String {
-        activeTerms.prefix(40).joined(separator: "、")
+        Self.formatTinyASRBiasString(terms: activeTerms)
+    }
+
+    /// Formats custom vocabulary terms for TinyASR `set_context`:
+    /// trims whitespace, splits accidental Chinese/English separators, deduplicates, truncates each term safely, and joins with single spaces.
+    public static func formatTinyASRBiasString(
+        terms: [String],
+        maxTerms: Int = 40,
+        maxTermLength: Int = 24
+    ) -> String {
+        let cleaned = sanitizeTermsForTinyASR(terms, maxTerms: maxTerms, maxTermLength: maxTermLength)
+        return cleaned.joined(separator: " ")
+    }
+
+    /// Normalizes free-form bias notes (which may contain "、" / "，" / "," / newlines) into space-separated tokens for TinyASR.
+    public static func sanitizeBiasNotesForTinyASR(
+        _ notes: String,
+        maxTerms: Int = 40,
+        maxTermLength: Int = 24
+    ) -> String {
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "、,，;；|/"))
+        let rawTokens = notes.components(separatedBy: separators)
+        return formatTinyASRBiasString(terms: rawTokens, maxTerms: maxTerms, maxTermLength: maxTermLength)
+    }
+
+    private static func sanitizeTermsForTinyASR(
+        _ terms: [String],
+        maxTerms: Int,
+        maxTermLength: Int
+    ) -> [String] {
+        let separators = CharacterSet(charactersIn: "、,，;；\n\r\t")
+        var seen = Set<String>()
+        var result: [String] = []
+
+        for raw in terms {
+            let pieces = raw.components(separatedBy: separators)
+            for piece in pieces {
+                let collapsed = piece
+                    .components(separatedBy: .whitespacesAndNewlines)
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !collapsed.isEmpty else { continue }
+                let safeTerm = collapsed.count > maxTermLength
+                    ? String(collapsed.prefix(maxTermLength))
+                    : collapsed
+                let key = safeTerm.lowercased()
+                if seen.insert(key).inserted {
+                    result.append(safeTerm)
+                    if result.count >= maxTerms {
+                        return result
+                    }
+                }
+            }
+        }
+        return result
     }
 
     /// System prompt instruction snippet for on-device LLM correction.

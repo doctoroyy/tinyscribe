@@ -91,6 +91,9 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
     public var correctionGuardNotices: [String]?
     public var completedActionItems: Set<String> = []
 
+    // ASR engine identifier (v2.1.0, optional for backward compatibility; e.g. "apple_speech_analyzer" or "tinyasr")
+    public var asrEngine: String?
+
     public var hasCorrection: Bool {
         guard let c = correctedText?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
         return !c.isEmpty
@@ -134,7 +137,8 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
         summaryModelName: String? = nil,
         summarizedAt: Date? = nil,
         summaryLatencySeconds: Double? = nil,
-        completedActionItems: Set<String> = []
+        completedActionItems: Set<String> = [],
+        asrEngine: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -162,6 +166,7 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
         self.summarizedAt = summarizedAt
         self.summaryLatencySeconds = summaryLatencySeconds
         self.completedActionItems = completedActionItems
+        self.asrEngine = asrEngine
     }
 
     enum CodingKeys: String, CodingKey {
@@ -171,6 +176,7 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
         case correctedAt, correctionLatencySeconds
         case summaryText, summaryModelID, summaryModelName, summarizedAt, summaryLatencySeconds
         case folderID, tags, correctionGuardNotices, completedActionItems
+        case asrEngine
     }
 
     public init(from decoder: Decoder) throws {
@@ -204,6 +210,22 @@ public struct TranscriptRecord: Identifiable, Codable, Hashable, Sendable {
         self.tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
         self.correctionGuardNotices = try c.decodeIfPresent([String].self, forKey: .correctionGuardNotices)
         self.completedActionItems = try c.decodeIfPresent(Set<String>.self, forKey: .completedActionItems) ?? []
+        self.asrEngine = try c.decodeIfPresent(String.self, forKey: .asrEngine)
+    }
+
+    public mutating func applyRefinedASR(
+        words: [TimedWord],
+        segments: [TranscriptSegment]? = nil,
+        fullText: String? = nil,
+        asrEngine: String
+    ) {
+        self.words = words
+        let resolvedSegments = (segments?.isEmpty == false) ? segments! : WordAssembler.buildSegments(from: words)
+        self.segments = resolvedSegments
+        let resolvedText = (fullText?.isEmpty == false) ? fullText! : WordAssembler.assembleText(from: words)
+        self.fullText = resolvedText
+        self.asrEngine = asrEngine
+        self.updatedAt = Date()
     }
 
     public mutating func applyCorrection(_ result: CorrectionResult) {
