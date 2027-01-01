@@ -1,8 +1,9 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// 单主屏容器。保留 `MainTabView` 类型名以兼容既有引用，
-/// 内部不再有 Tab 和自定义悬浮 Dock：首页就是「记录」，
-/// 录音台以全屏呈现，导入与设置以 Sheet 呈现。
+/// 首页即「声记」记录主屏，录音台全屏呈现，文件导入一步直达系统选择器，
+/// 无语音模型时就地一键准备，不踢去设置迷路。
 struct MainTabView: View {
     let engine: TinyASREngine
     let modelManager: ModelManager
@@ -15,13 +16,25 @@ struct MainTabView: View {
     /// 兼容保留：外部入口（快捷指令、Live Activity、Open-In）通过它发出请求，处理后回到 .library。
     @Binding var selectedTab: AppTab
 
+    private enum ModelSetupPurpose {
+        case record
+        case importFile
+    }
+
     @State private var recordingSession: RecordingSessionController
     @State private var importSession: ImportSessionController
     @State private var path: [UUID] = []
-    @State private var showImport = false
+    @State private var showImportSheet = false
+    @State private var importSheetAutoPicker = false
+    @State private var showDirectFilePicker = false
+    @State private var showImportPaywall = false
     @State private var showSettings = false
-    @State private var pendingDetailAfterStage: UUID?
+    @State private var setupSheetPurpose: ModelSetupPurpose?
     @Environment(\.scenePhase) private var scenePhase
+
+    private let supportedImportTypes: [UTType] = [
+        .audio, .movie, .mpeg4Audio, .mp3, .wav, .mpeg4Movie, .quickTimeMovie
+    ]
 
     init(
         engine: TinyASREngine,
@@ -75,11 +88,12 @@ struct MainTabView: View {
             recordingSession: recordingSession,
             importSession: importSession,
             path: $path,
-            openImport: { presentImport() },
+            openDirectImport: { triggerDirectImport() },
+            openImportSheet: { presentImportSheet(autoOpenPicker: false) },
             openSettings: { presentSettings() }
         )
-        .tint(TSTheme.aiIndigo)
-        .fullScreenCover(isPresented: stageBinding, onDismiss: handleStageDismissed) {
+        .tint(TSTheme.accent)
+        .fullScreenCover(isPresented: stageBinding) {
             RecordView(
                 session: recordingSession,
                 modelManager: modelManager,
@@ -89,10 +103,18 @@ struct MainTabView: View {
                 openModels: { presentSettings() }
             )
         }
-        .sheet(isPresented: $showImport) {
+        .fileImporter(
+            isPresented: $showDirectFilePicker,
+            allowedContentTypes: supportedImportTypes,
+            allowsMultipleSelection: true
+        ) { result in
+            importSession.handlePickedFiles(result)
+        }
+        .sheet(isPresented: $showImportSheet, onDismiss: { importSheetAutoPicker = false }) {
             ImportView(
                 session: importSession,
-                openModels: { presentSettings() }
+                openModels: { presentSettings() },
+                autoOpenPickerOnAppear: importSheetAutoPicker
             )
             .presentationDragIndicator(.visible)
         }
@@ -106,14 +128,35 @@ struct MainTabView: View {
             )
             .presentationDragIndicator(.visible)
         }
-        .alert("需要离线语音模型", isPresented: Binding(
-            get: { recordingSession.missingModelPrompt },
-            set: { recordingSession.missingModelPrompt = $0 }
-        )) {
-            Button("去下载") { presentSettings() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("当前语言的语音模型尚未下载，请先在「设置」中下载后再录音。")
+        .sheet(isPresented: quickSetupBinding) {
+            QuickModelSetupSheet(
+                modelManager: modelManager,
+                actionTitle: setupSheetPurpose == .importFile ? "一键准备并选择文件" : "一键准备并开始录音",
+                onReady: {
+                    let purpose = setupSheetPurpose
+                    setupSheetPurpose = nil
+                    recordingSession.missingModelPrompt = false
+                    switch purpose {
+                    case .record, .none:
+                        recordingSession.startOrExpand()
+                    case .importFile:
+                        showDirectFilePicker = true
+                    }
+                },
+                onOpenSettings: {
+                    setupSheetPurpose = nil
+                    recordingSession.missingModelPrompt = false
+                    presentSettings()
+                }
+            )
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showImportPaywall) {
+            PaywallView(
+                entitlementManager: entitlementManager,
+                highlightFeature: importSession.paywallFeature
+            )
         }
         .alert("提示", isPresented: Binding(
             get: { recordingSession.errorMessage != nil && !recordingSession.isStagePresented },
@@ -138,6 +181,16 @@ struct MainTabView: View {
             Button("确定", role: .cancel) {}
         } message: {
             Text(importSession.errorMessage ?? "")
+        }
+        .onChange(of: recordingSession.missingModelPrompt) { _, missing in
+            if missing {
+                setupSheetPurpose = .record
+            }
+        }
+        .onChange(of: importSession.paywallFeature) { _, feature in
+            if feature != nil && !importSession.isSheetPresented {
+                showImportPaywall = true
+            }
         }
         .onChange(of: recordingSession.outcomeSerial) { _, _ in
             handleRecordingOutcome()
@@ -174,21 +227,51 @@ struct MainTabView: View {
         )
     }
 
+    private var quickSetupBinding: Binding<Bool> {
+        Binding(
+            get: { setupSheetPurpose != nil },
+            set: { presented in
+                if !presented {
+                    setupSheetPurpose = nil
+                    recordingSession.missingModelPrompt = false
+                }
+            }
+        )
+    }
+
     // MARK: - Presentation
 
-    private func presentImport() {
+    /// 首页左侧「导入」一键直达：有模型且空闲时直接弹出系统文件选择器，无模型时就地准备，导入中则查看进度。
+    private func triggerDirectImport() {
         if recordingSession.isStagePresented {
             recordingSession.minimize()
         }
         showSettings = false
-        showImport = true
+        if importSession.isProcessing {
+            presentImportSheet(autoOpenPicker: false)
+            return
+        }
+        if modelManager.installedLanguages.isEmpty || !modelManager.hasVAD {
+            setupSheetPurpose = .importFile
+            return
+        }
+        showDirectFilePicker = true
+    }
+
+    private func presentImportSheet(autoOpenPicker: Bool) {
+        if recordingSession.isStagePresented {
+            recordingSession.minimize()
+        }
+        showSettings = false
+        importSheetAutoPicker = autoOpenPicker
+        showImportSheet = true
     }
 
     private func presentSettings() {
         if recordingSession.isStagePresented {
             recordingSession.minimize()
         }
-        showImport = false
+        showImportSheet = false
         showSettings = true
     }
 
@@ -198,29 +281,15 @@ struct MainTabView: View {
         guard let outcome = recordingSession.consumeOutcome() else { return }
         switch outcome {
         case .saved(let id):
-            // 等全屏录音台关闭动画结束后再 push，避免转场冲突。
-            pendingDetailAfterStage = id
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 450_000_000)
-                if pendingDetailAfterStage == id {
-                    pendingDetailAfterStage = nil
-                    openDetail(id)
-                }
-            }
+            // 同步推入详情页，全屏录音台收起后直接呈现详情，不再闪现首页列表。
+            openDetail(id)
         case .tooShort, .discarded:
             break
         }
     }
 
-    private func handleStageDismissed() {
-        if let id = pendingDetailAfterStage {
-            pendingDetailAfterStage = nil
-            openDetail(id)
-        }
-    }
-
     private func openDetail(_ id: UUID) {
-        showImport = false
+        showImportSheet = false
         showSettings = false
         if path.last == id { return }
         path = [id]
@@ -231,17 +300,12 @@ struct MainTabView: View {
     private func handleImportFinished() {
         let completed = importSession.completedRecords
         guard !importSession.lastFinishCancelled || !completed.isEmpty else { return }
-        guard importSession.isSheetPresented else { return }
         if completed.count == 1, importSession.batchTotal <= 1 {
-            showImport = false
             let id = completed[0].id
-            // 等 Sheet 关闭动画结束后再 push。
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 350_000_000)
-                openDetail(id)
-            }
+            showImportSheet = false
+            openDetail(id)
         } else if !completed.isEmpty {
-            showImport = false
+            showImportSheet = false
             path = []
         }
     }
@@ -255,7 +319,7 @@ struct MainTabView: View {
         case .record:
             recordingSession.expandIfActive()
         case .importFile:
-            presentImport()
+            triggerDirectImport()
         case .models:
             presentSettings()
         }
@@ -266,7 +330,7 @@ struct MainTabView: View {
     private func consumeStartRecordingIfNeeded() {
         guard let token = actionBus.pendingStartRecordingToken else { return }
         actionBus.consumeStartRecordingToken(token)
-        showImport = false
+        showImportSheet = false
         showSettings = false
         recordingSession.startOrExpand()
     }
@@ -278,10 +342,162 @@ struct MainTabView: View {
             recordingSession.minimize()
         }
         showSettings = false
-        showImport = true
-        // Sheet 出现时 ImportView 会 drain；若 Sheet 已经打开，onChange 也会处理。
+        importSheetAutoPicker = false
+        showImportSheet = true
         if importSession.isSheetPresented {
             importSession.consumeIncomingSharedFilesIfNeeded()
+        }
+    }
+}
+
+// MARK: - 就地一键准备中文离线语音弹层
+
+/// 点击录音或导入时若尚无离线语音包，就地弹出本层直接一键下载，下完自动继续，绝不踢去设置迷路。
+private struct QuickModelSetupSheet: View {
+    @Bindable var modelManager: ModelManager
+    let actionTitle: String
+    let onReady: () -> Void
+    let onOpenSettings: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    private var defaultSpec: ASRModelSpec {
+        ModelCatalog.allModels.first(where: { $0.id == "zh" }) ?? ModelCatalog.allModels[0]
+    }
+
+    private var downloadState: ModelDownloadState {
+        modelManager.downloadStates[defaultSpec.id] ?? .idle
+    }
+
+    private var isReady: Bool {
+        modelManager.hasVAD && !modelManager.installedLanguages.isEmpty
+    }
+
+    private var approxTotalMB: Int {
+        Int((defaultSpec.approxSizeMB + ModelCatalog.sileroVAD.approxSizeMB + ModelCatalog.tinyPar.approxSizeMB).rounded())
+    }
+
+    var body: some View {
+        VStack(spacing: 20) {
+            Spacer(minLength: 4)
+
+            ZStack {
+                Circle()
+                    .fill(TSTheme.record.opacity(0.12))
+                    .frame(width: 60, height: 60)
+                Image(systemName: "waveform.badge.mic")
+                    .font(.system(size: 26, weight: .medium))
+                    .foregroundStyle(TSTheme.record)
+            }
+
+            VStack(spacing: 8) {
+                Text("先准备中文离线语音包")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(TSTheme.inkPrimary)
+                Text("约 \(approxTotalMB) MB · 纯本地识别，断网也能用，录音绝不上传")
+                    .font(.subheadline)
+                    .foregroundStyle(TSTheme.inkSecondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+            }
+
+            stateActionArea
+                .padding(.top, 4)
+
+            Button {
+                onOpenSettings()
+            } label: {
+                Text("需要英文或其他语种？去设置选择")
+                    .font(.footnote)
+                    .foregroundStyle(TSTheme.inkTertiary)
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(TSTheme.canvas.ignoresSafeArea())
+        .onChange(of: isReady) { _, ready in
+            if ready {
+                TSHaptics.notify(.success)
+                onReady()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var stateActionArea: some View {
+        switch downloadState {
+        case .idle:
+            Button {
+                TSHaptics.impact(.medium)
+                modelManager.downloadModel(defaultSpec)
+            } label: {
+                Text(actionTitle)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                    .background(TSTheme.record, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(.plain)
+
+        case .downloading(let progress):
+            VStack(spacing: 10) {
+                ProgressView(value: min(1, max(0, progress)))
+                    .tint(TSTheme.record)
+                HStack {
+                    Text("正在下载中文语音包… \(Int((progress * 100).rounded()))%")
+                        .font(.footnote.weight(.medium).monospacedDigit())
+                        .foregroundStyle(TSTheme.inkSecondary)
+                    Spacer()
+                    Button("取消") {
+                        modelManager.cancelDownload(id: defaultSpec.id)
+                    }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(TSTheme.inkTertiary)
+                }
+            }
+            .padding(16)
+            .background(TSTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(TSTheme.separator.opacity(0.65), lineWidth: 0.5)
+            )
+
+        case .decompressing:
+            HStack(spacing: 10) {
+                ProgressView()
+                    .tint(TSTheme.record)
+                Text("正在配置离线语音包，马上就好…")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(TSTheme.inkSecondary)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 50)
+            .background(TSTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+        case .failed(let message):
+            VStack(spacing: 10) {
+                Text("下载未完成：\(message)")
+                    .font(.footnote)
+                    .foregroundStyle(TSTheme.destructive)
+                    .multilineTextAlignment(.center)
+                Button {
+                    TSHaptics.impact(.medium)
+                    modelManager.downloadModel(defaultSpec)
+                } label: {
+                    Text("重试下载")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(TSTheme.record, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 }

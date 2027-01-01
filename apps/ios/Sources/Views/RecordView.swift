@@ -1,8 +1,9 @@
 import SwiftUI
 import UIKit
 
-/// 一键录音台：由首页底部录音键直接开始录音后全屏呈现。
-/// 录音状态全部来自 App 级 `RecordingSessionController`，下拉最小化后录音继续。
+/// 2.0 一键录音台：暖纸画布（深色暖炭黑）；
+/// 上方实时滚动转写文字区为视觉重心，中部真实动态声波 + ≥48pt 等宽计时器，
+/// 底部三键清晰分开：左「取消（二次确认）」· 中「暂停/继续」· 右朱红实心「完成」。
 struct RecordView: View {
     @Bindable var session: RecordingSessionController
     @Bindable var modelManager: ModelManager
@@ -19,6 +20,7 @@ struct RecordView: View {
     @State private var followsLatest = true
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
 
     private var activeCustomPrompt: CustomPrompt? {
         guard entitlementManager.isPro, let id = modelManager.selectedCustomPromptID else { return nil }
@@ -35,36 +37,41 @@ struct RecordView: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 6)
 
-            statusLine
-                .padding(.top, 18)
-
-            Text(session.formattedElapsed)
-                .font(.system(size: 64, weight: .light).monospacedDigit())
-                .foregroundStyle(TSTheme.inkPrimary)
-                .contentTransition(reduceMotion ? .identity : .numericText())
-                .padding(.top, 4)
-                .accessibilityLabel("录音时长 \(session.formattedElapsed)")
-
-            LiveLevelWaveformView(
-                levels: session.levelHistory,
-                isActive: session.isCapturingAudio
-            )
-            .frame(height: 72)
-            .padding(.horizontal, 20)
-            .padding(.top, 18)
-
+            // 上方：实时滚动转写文字区（核心视觉重心）
             LiveTranscriptArea(
                 committedWords: session.committedWords,
                 partialWords: session.partialWords,
+                isPreparing: session.isPreparing,
                 isRecording: session.isRecording,
                 followsLatest: $followsLatest
             )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(.horizontal, 24)
-            .padding(.top, 20)
+            .padding(.top, 12)
 
+            // 中部：真实动态声波 + ≥48pt 大号等宽计时器
+            VStack(spacing: 10) {
+                LiveLevelWaveformView(
+                    levels: session.levelHistory,
+                    isActive: session.isCapturingAudio
+                )
+                .frame(height: 54)
+                .padding(.horizontal, 24)
+
+                Text(session.formattedElapsed)
+                    .font(.system(size: 52, weight: .light).monospacedDigit())
+                    .foregroundStyle(TSTheme.inkPrimary)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .accessibilityLabel("录音时长 \(session.formattedElapsed)")
+
+                statusSubline
+            }
+            .padding(.top, 14)
+
+            // 底部三键：左「取消」· 中「暂停/继续」· 右朱红实心「完成」
             controlDeck
-                .padding(.top, 12)
-                .padding(.bottom, 20)
+                .padding(.top, 22)
+                .padding(.bottom, 26)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(TSTheme.canvas.ignoresSafeArea())
@@ -92,13 +99,13 @@ struct RecordView: View {
         } message: {
             Text(session.errorMessage ?? "")
         }
-        .confirmationDialog("丢弃这段录音？", isPresented: $confirmDiscard, titleVisibility: .visible) {
+        .confirmationDialog("取消并丢弃这段录音？", isPresented: $confirmDiscard, titleVisibility: .visible) {
             Button("丢弃录音", role: .destructive) {
                 Task { await session.discard() }
             }
             Button("继续录音", role: .cancel) {}
         } message: {
-            Text("录音和已识别的文字都会被删除，且无法恢复。")
+            Text("当前录音和已识别的文字都会被删除，且无法恢复。")
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -126,7 +133,19 @@ struct RecordView: View {
 
             Spacer()
 
-            languageMenu
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(session.isCapturingAudio ? TSTheme.record : TSTheme.inkTertiary)
+                    .frame(width: 7, height: 7)
+                Text(session.statusText)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(TSTheme.inkPrimary)
+                if !modelManager.installedLanguages.isEmpty {
+                    Text("·")
+                        .foregroundStyle(TSTheme.inkTertiary)
+                    languageMenu
+                }
+            }
 
             Spacer()
 
@@ -134,43 +153,38 @@ struct RecordView: View {
         }
     }
 
-    @ViewBuilder
     private var languageMenu: some View {
-        if !modelManager.installedLanguages.isEmpty {
-            Menu {
-                ForEach(modelManager.installedLanguages, id: \.self) { code in
-                    Button {
-                        modelManager.selectedLanguageCode = code
-                    } label: {
-                        if code == modelManager.selectedLanguageCode {
-                            Label(ModelCatalog.languageLabel(for: code), systemImage: "checkmark")
-                        } else {
-                            Text(ModelCatalog.languageLabel(for: code))
-                        }
+        Menu {
+            ForEach(modelManager.installedLanguages, id: \.self) { code in
+                Button {
+                    modelManager.selectedLanguageCode = code
+                } label: {
+                    if code == modelManager.selectedLanguageCode {
+                        Label(ModelCatalog.languageLabel(for: code), systemImage: "checkmark")
+                    } else {
+                        Text(ModelCatalog.languageLabel(for: code))
                     }
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Text(ModelCatalog.languageLabel(for: modelManager.selectedLanguageCode))
-                        .font(.subheadline.weight(.medium))
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                .foregroundStyle(TSTheme.inkSecondary)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
             }
-            .disabled(session.isRecording || session.isFinishing)
-            .accessibilityLabel("转写语言")
+        } label: {
+            HStack(spacing: 3) {
+                Text(ModelCatalog.languageLabel(for: modelManager.selectedLanguageCode))
+                    .font(.subheadline)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            .foregroundStyle(TSTheme.inkSecondary)
         }
+        .disabled(session.isRecording || session.isFinishing)
+        .accessibilityLabel("转写语言")
     }
 
     private var optionsMenu: some View {
         Menu {
             if modelManager.activeLLMModel != nil {
-                Toggle("结束后自动 AI 修正", isOn: $modelManager.autoCorrectionEnabled)
+                Toggle("结束后自动 AI 整理", isOn: $modelManager.autoCorrectionEnabled)
 
-                Section("修正风格") {
+                Section("整理风格") {
                     ForEach(CorrectionMode.allCases) { mode in
                         Button {
                             modelManager.defaultCorrectionMode = mode
@@ -210,7 +224,7 @@ struct RecordView: View {
                     session.minimize()
                     openModels()
                 } label: {
-                    Label("下载本地 AI 模型…", systemImage: "arrow.down.circle")
+                    Label("下载本地 AI 整理模型…", systemImage: "arrow.down.circle")
                 }
             }
 
@@ -220,15 +234,6 @@ struct RecordView: View {
                 showToolsSheet = true
             } label: {
                 Label("词库与提示词…", systemImage: "character.book.closed")
-            }
-
-            if session.isRecording {
-                Divider()
-                Button(role: .destructive) {
-                    confirmDiscard = true
-                } label: {
-                    Label("丢弃录音", systemImage: "trash")
-                }
             }
         } label: {
             Image(systemName: "ellipsis")
@@ -240,38 +245,44 @@ struct RecordView: View {
         .accessibilityLabel("录音选项")
     }
 
-    // MARK: - Status
-
-    private var statusLine: some View {
-        HStack(spacing: 7) {
-            Circle()
-                .fill(statusDotColor)
-                .frame(width: 8, height: 8)
-            Text(session.statusText)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(TSTheme.inkSecondary)
-            if modelManager.activeLLMModel != nil && session.isRecording {
-                Text("·")
-                    .foregroundStyle(TSTheme.inkTertiary)
-                Text(modelManager.autoCorrectionEnabled ? "结束后自动修正：\(activeCorrectionLabel)" : "自动修正已关")
-                    .font(.footnote)
-                    .foregroundStyle(TSTheme.inkTertiary)
-                    .lineLimit(1)
-            }
+    @ViewBuilder
+    private var statusSubline: some View {
+        if modelManager.activeLLMModel != nil && session.isRecording {
+            Text(modelManager.autoCorrectionEnabled ? "录完自动整理：\(activeCorrectionLabel)" : "自动整理已关")
+                .font(.caption)
+                .foregroundStyle(TSTheme.inkTertiary)
+                .lineLimit(1)
+        } else {
+            Text("纯本地识别 · 下滑可后台继续")
+                .font(.caption)
+                .foregroundStyle(TSTheme.inkTertiary)
+                .lineLimit(1)
         }
-        .accessibilityElement(children: .combine)
     }
 
-    private var statusDotColor: Color {
-        if session.isCapturingAudio { return TSTheme.recordRed }
-        return TSTheme.inkTertiary
-    }
-
-    // MARK: - Controls
+    // MARK: - Bottom 3-Button Deck
 
     private var controlDeck: some View {
-        HStack(alignment: .top, spacing: 0) {
-            sideButton(
+        HStack(alignment: .center, spacing: 0) {
+            // 左：取消（二次确认防误丢）
+            deckSecondaryButton(
+                systemImage: "xmark",
+                title: "取消",
+                tint: TSTheme.inkSecondary,
+                enabled: session.isRecording || session.isPreparing
+            ) {
+                TSHaptics.impact(.light)
+                if session.isPreparing {
+                    Task { await session.discard() }
+                } else {
+                    confirmDiscard = true
+                }
+            }
+
+            Spacer(minLength: 16)
+
+            // 中：暂停 / 继续
+            deckSecondaryButton(
                 systemImage: session.isUserPaused ? "play.fill" : "pause.fill",
                 title: session.isUserPaused ? "继续" : "暂停",
                 tint: TSTheme.inkPrimary,
@@ -281,8 +292,9 @@ struct RecordView: View {
                 session.togglePause()
             }
 
-            Spacer(minLength: 12)
+            Spacer(minLength: 16)
 
+            // 右：朱红实心「完成」
             Button {
                 TSHaptics.impact(.medium)
                 Task { await session.stopAndSave() }
@@ -290,44 +302,42 @@ struct RecordView: View {
                 VStack(spacing: 8) {
                     ZStack {
                         Circle()
-                            .strokeBorder(TSTheme.recordRed.opacity(0.35), lineWidth: 3)
-                            .frame(width: 84, height: 84)
+                            .fill(TSTheme.record)
+                            .frame(width: 64, height: 64)
+                            .shadow(
+                                color: scheme == .dark ? .clear : TSTheme.record.opacity(0.32),
+                                radius: 12,
+                                x: 0,
+                                y: 5
+                            )
+
                         if session.isPreparing || session.isFinishing {
                             ProgressView()
-                                .tint(TSTheme.recordRed)
+                                .tint(.white)
                         } else {
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(TSTheme.recordRed)
-                                .frame(width: 30, height: 30)
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 24, weight: .bold))
+                                .foregroundStyle(.white)
                         }
                     }
-                    .frame(width: 88, height: 88)
+                    .frame(width: 68, height: 68)
                     .contentShape(Circle())
-                    Text("停止")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(TSTheme.inkSecondary)
+
+                    Text("完成")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(TSTheme.record)
                 }
+                .frame(width: 76)
             }
             .buttonStyle(RecordPressStyle())
             .disabled(!session.isRecording)
-            .accessibilityLabel("停止并保存")
-
-            Spacer(minLength: 12)
-
-            sideButton(
-                systemImage: "trash",
-                title: "丢弃",
-                tint: TSTheme.inkSecondary,
-                enabled: session.isRecording
-            ) {
-                TSHaptics.impact(.light)
-                confirmDiscard = true
-            }
+            .opacity(session.isRecording ? 1 : 0.45)
+            .accessibilityLabel("完成并保存录音")
         }
         .padding(.horizontal, 36)
     }
 
-    private func sideButton(
+    private func deckSecondaryButton(
         systemImage: String,
         title: String,
         tint: Color,
@@ -340,13 +350,18 @@ struct RecordView: View {
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(tint)
                     .frame(width: 56, height: 56)
-                    .background(TSTheme.surfaceSecondary, in: Circle())
+                    .background(TSTheme.surface, in: Circle())
+                    .overlay(
+                        Circle()
+                            .strokeBorder(TSTheme.separator.opacity(0.75), lineWidth: 0.5)
+                    )
+                    .frame(width: 68, height: 68)
+
                 Text(title)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(TSTheme.inkSecondary)
             }
-            .frame(width: 72)
-            .padding(.top, 16)
+            .frame(width: 76)
             .contentShape(Rectangle())
         }
         .buttonStyle(RecordPressStyle())
@@ -359,109 +374,116 @@ struct RecordView: View {
         DragGesture(minimumDistance: 24)
             .onChanged { value in
                 guard value.translation.height > 0, abs(value.translation.height) > abs(value.translation.width) else { return }
-                dragOffset = value.translation.height * 0.6
+                dragOffset = value.translation.height * 0.65
             }
             .onEnded { value in
-                let shouldMinimize = value.translation.height > 120 || value.predictedEndTranslation.height > 260
-                if shouldMinimize && session.isActive {
+                if value.translation.height > 110 {
                     TSHaptics.impact(.light)
-                    session.minimize()
-                }
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                     dragOffset = 0
+                    session.minimize()
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        dragOffset = 0
+                    }
                 }
             }
     }
 }
 
 private struct RecordPressStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.94 : 1)
-            .opacity(configuration.isPressed ? 0.9 : 1)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed ? 0.93 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 
-// MARK: - 实时电平声波（最新在右，向左滚动）
+// MARK: - 真实实时波形
 
-struct LiveLevelWaveformView: View {
-    /// 0...1，末尾为最新
+private struct LiveLevelWaveformView: View {
     let levels: [Float]
     let isActive: Bool
 
     var body: some View {
-        Canvas { ctx, size in
+        Canvas { context, size in
             let barWidth: CGFloat = 3
-            let gap: CGFloat = 2.5
-            let capacity = max(1, Int((size.width + gap) / (barWidth + gap)))
-            let visible = Array(levels.suffix(capacity))
+            let spacing: CGFloat = 3.5
+            let step = barWidth + spacing
+            let capacity = max(1, Int(size.width / step))
             let midY = size.height / 2
-            let color = isActive ? TSTheme.recordRed : TSTheme.inkTertiary
+            let maxBarHeight = size.height - 6
+            let tail = Array(levels.suffix(capacity))
+            let leadingEmpty = max(0, capacity - tail.count)
 
-            var base = Path()
-            base.move(to: CGPoint(x: 0, y: midY))
-            base.addLine(to: CGPoint(x: size.width, y: midY))
-            ctx.stroke(base, with: .color(TSTheme.border), lineWidth: 0.5)
+            let activeColor = TSTheme.record
+            let mutedColor = TSTheme.inkQuaternary
 
-            let startX = size.width - CGFloat(visible.count) * (barWidth + gap) + gap
-            for (i, lv) in visible.enumerated() {
-                let amp = CGFloat(min(1, max(0.04, lv)))
-                let h = max(3, amp * size.height)
-                let x = startX + CGFloat(i) * (barWidth + gap)
-                let rect = CGRect(x: x, y: midY - h / 2, width: barWidth, height: h)
-                let age = Double(visible.count - 1 - i) / Double(max(1, visible.count - 1))
-                ctx.fill(
-                    Path(roundedRect: rect, cornerRadius: barWidth / 2),
-                    with: .color(color.opacity(1 - 0.55 * age))
-                )
+            for index in 0..<capacity {
+                let x = CGFloat(index) * step + (size.width - CGFloat(capacity) * step + spacing) / 2
+                let level: CGFloat
+                let hasSample: Bool
+                if index < leadingEmpty {
+                    level = 0.05
+                    hasSample = false
+                } else {
+                    level = CGFloat(tail[index - leadingEmpty])
+                    hasSample = true
+                }
+                let shaped = pow(max(0.04, min(1, level)), 0.72)
+                let height = max(4, shaped * maxBarHeight)
+                let rect = CGRect(x: x, y: midY - height / 2, width: barWidth, height: height)
+                let path = Path(roundedRect: rect, cornerRadius: barWidth / 2)
+                let opacity: Double
+                if !hasSample {
+                    opacity = 0.35
+                } else if isActive {
+                    opacity = 0.45 + 0.55 * Double(shaped)
+                } else {
+                    opacity = 0.35
+                }
+                context.fill(path, with: .color((isActive && hasSample ? activeColor : mutedColor).opacity(opacity)))
             }
         }
         .accessibilityHidden(true)
     }
 }
 
-// MARK: - 实时字幕
+// MARK: - 实时转写文字区
 
 private struct LiveTranscriptArea: View {
     let committedWords: [TimedWord]
     let partialWords: [TimedWord]
+    let isPreparing: Bool
     let isRecording: Bool
     @Binding var followsLatest: Bool
+
+    private var hasText: Bool {
+        !committedWords.isEmpty || !partialWords.isEmpty
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    if committedWords.isEmpty && partialWords.isEmpty {
-                        Text(isRecording ? "正在聆听，请开始说话…" : "正在准备…")
-                            .font(.system(size: 18))
-                            .foregroundStyle(TSTheme.inkTertiary)
+                VStack(alignment: .leading, spacing: 0) {
+                    if hasText {
+                        transcriptText
+                            .font(.system(size: 19, weight: .regular))
+                            .lineSpacing(8)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
-                        transcriptText
-                            .font(.system(size: 18))
-                            .lineSpacing(7)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(isPreparing ? "正在准备麦克风，请稍候…" : (isRecording ? "正在聆听，请直接说话…" : "准备就绪"))
+                                .font(.system(size: 19, weight: .regular))
+                                .foregroundStyle(TSTheme.inkTertiary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 12)
                     }
-                    Color.clear.frame(height: 1).id("bottom")
+                    Color.clear.frame(height: 16).id("bottom")
                 }
                 .padding(.vertical, 8)
             }
-            .mask(
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .black, location: 0.08),
-                        .init(color: .black, location: 1)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
+            .scrollIndicators(.hidden)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 12).onChanged { value in
                     if value.translation.height > 8 { followsLatest = false }
