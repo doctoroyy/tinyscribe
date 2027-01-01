@@ -1051,9 +1051,9 @@ private struct FolderManagementView: View {
     let transcriptStore: TranscriptStore
     @Environment(\.dismiss) private var dismiss
     @State private var newName = ""
-    @State private var renaming: TranscriptFolder?
+    @State private var renaming: Folder?
     @State private var renameText = ""
-    @State private var deleting: TranscriptFolder?
+    @State private var deleting: Folder?
 
     var body: some View {
         NavigationStack {
