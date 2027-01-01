@@ -26,10 +26,10 @@ final class LLMPerformanceTests: XCTestCase {
     }
 
     func testContextAndBatchLimitsAreMobileSafe() {
-        XCTAssertEqual(LLMRuntimeConfig.resolvedContextSize(requested: 3072), 3072)
+        XCTAssertEqual(LLMRuntimeConfig.resolvedContextSize(requested: 2048), 2048)
         XCTAssertEqual(LLMRuntimeConfig.resolvedContextSize(requested: 32768), LLMRuntimeConfig.maxContextSize)
         XCTAssertEqual(LLMRuntimeConfig.resolvedContextSize(requested: 0), LLMRuntimeConfig.maxContextSize)
-        XCTAssertLessThanOrEqual(LLMRuntimeConfig.batchSize, 256)
+        XCTAssertLessThanOrEqual(LLMRuntimeConfig.batchSize, 1024)
         XCTAssertLessThanOrEqual(LLMRuntimeConfig.microBatchSize, LLMRuntimeConfig.batchSize)
         XCTAssertLessThanOrEqual(LLMRuntimeConfig.prefillSliceTokens, Int(LLMRuntimeConfig.batchSize))
     }

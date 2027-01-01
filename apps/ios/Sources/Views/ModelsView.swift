@@ -10,6 +10,8 @@ struct ModelsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showPaywall = false
     @State private var showAdvancedOptions = false
+    @AppStorage("tinyscribe.asr.preferAppleSpeech") private var preferAppleSpeech = true
+    @State private var cloudConfig = CloudLLMSettingsStore.load()
 
     private var availableLanguages: [String] {
         let installed = modelManager.installedLanguages
@@ -133,6 +135,18 @@ struct ModelsView: View {
                         }
                     }
                     .foregroundStyle(TSTheme.inkPrimary)
+
+                    Toggle(isOn: $preferAppleSpeech) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("优先使用 Apple 高精度离线识别")
+                                .font(.subheadline)
+                                .foregroundStyle(TSTheme.inkPrimary)
+                            Text("iOS 26+ 录完自动精转，中英混说更准确、免下载大语音包")
+                                .font(.caption)
+                                .foregroundStyle(TSTheme.inkSecondary)
+                        }
+                    }
+                    .tint(TSTheme.record)
                 } header: {
                     Text("离线语音与 AI 整理")
                 } footer: {
@@ -157,6 +171,45 @@ struct ModelsView: View {
                         .font(.caption)
                         .foregroundStyle(TSTheme.inkSecondary)
                         .listRowSeparator(.hidden, edges: .top)
+
+                    Picker("AI 整理提速引擎", selection: Bindable(correctionService).enginePreference) {
+                        ForEach(AIEnginePreference.allCases) { pref in
+                            Text(pref.titleZH).tag(pref)
+                        }
+                    }
+                    .foregroundStyle(TSTheme.inkPrimary)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(correctionService.enginePreference.subtitleZH)
+                            .font(.caption)
+                            .foregroundStyle(TSTheme.inkSecondary)
+                        Text("Apple 端侧智能：\(AppleFoundationModelsEngine.availability().statusDescriptionZH)")
+                            .font(.caption2)
+                            .foregroundStyle(TSTheme.inkTertiary)
+                    }
+                    .listRowSeparator(.hidden, edges: .top)
+
+                    NavigationLink {
+                        CloudBYOKSettingsView(onSaved: {
+                            cloudConfig = CloudLLMSettingsStore.load()
+                        })
+                    } label: {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("云端极速通道（自带 API Key）")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(TSTheme.inkPrimary)
+                                Text("可选配置 DeepSeek、阿里云百炼或 OpenAI，1–2 秒极速整理")
+                                    .font(.caption)
+                                    .foregroundStyle(TSTheme.inkSecondary)
+                            }
+                            Spacer()
+                            Text(cloudConfig.isReady ? "已开启 · \(cloudConfig.provider.displayNameZH)" : "未开启")
+                                .font(.caption)
+                                .foregroundStyle(cloudConfig.isReady ? TSTheme.record : TSTheme.inkTertiary)
+                        }
+                        .padding(.vertical, 2)
+                    }
                 } header: {
                     Text("自动 AI 整理与风格偏好")
                 } footer: {
@@ -324,6 +377,7 @@ struct ModelsView: View {
             }
             .onAppear {
                 modelManager.refreshInstalledState()
+                cloudConfig = CloudLLMSettingsStore.load()
             }
         }
     }
@@ -815,6 +869,147 @@ private struct CoreAssetRowView: View {
                     .buttonStyle(.bordered)
                     .tint(TSTheme.record)
                     .controlSize(.small)
+                }
+            }
+        }
+    }
+}
+
+
+// MARK: - Level-2: Optional BYOK Cloud Acceleration
+
+private struct CloudBYOKSettingsView: View {
+    let onSaved: () -> Void
+
+    @State private var config: CloudLLMConfiguration = CloudLLMSettingsStore.load()
+    @State private var isTesting = false
+    @State private var testStatusMessage: String?
+    @State private var testSucceeded = false
+
+    private let cloudEngine = OpenAICompatibleLLMEngine()
+
+    var body: some View {
+        List {
+            Section {
+                Toggle("开启云端极速通道", isOn: $config.isEnabled)
+                    .tint(TSTheme.record)
+                    .foregroundStyle(TSTheme.inkPrimary)
+            } footer: {
+                Text("默认关闭。开启后，仅在触发 AI 整理或摘要时将转写文本发送给你填写的服务商；断网或接口报错时自动回退本地模型。")
+            }
+            .listRowBackground(TSTheme.surface)
+
+            Section("服务商与模型") {
+                Picker("快捷预设", selection: $config.provider) {
+                    ForEach(CloudLLMProviderPreset.allCases) { preset in
+                        Text(preset.displayNameZH).tag(preset)
+                    }
+                }
+                .foregroundStyle(TSTheme.inkPrimary)
+                .onChange(of: config.provider) { _, newProvider in
+                    if newProvider != .custom {
+                        config.baseURL = newProvider.defaultBaseURL
+                        config.modelName = newProvider.defaultModelName
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("接口地址（Base URL）")
+                        .font(.caption)
+                        .foregroundStyle(TSTheme.inkSecondary)
+                    TextField("https://api.deepseek.com/v1", text: $config.baseURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .font(.subheadline)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("模型名称")
+                        .font(.caption)
+                        .foregroundStyle(TSTheme.inkSecondary)
+                    TextField("deepseek-chat", text: $config.modelName)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.subheadline)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("API Key（安全保存在系统钥匙串）")
+                        .font(.caption)
+                        .foregroundStyle(TSTheme.inkSecondary)
+                    SecureField("sk-...", text: $config.apiKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.subheadline)
+                }
+            }
+            .listRowBackground(TSTheme.surface)
+
+            Section {
+                Button {
+                    saveConfig()
+                    runConnectionTest()
+                } label: {
+                    HStack {
+                        if isTesting {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在测试连接…")
+                        } else {
+                            Label("保存并测试连接", systemImage: "bolt.horizontal.circle")
+                        }
+                        Spacer()
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(TSTheme.record)
+                }
+                .disabled(isTesting || config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                if let testStatusMessage {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: testSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(testSucceeded ? .green : TSTheme.record)
+                        Text(testStatusMessage)
+                            .font(.caption)
+                            .foregroundStyle(TSTheme.inkSecondary)
+                    }
+                }
+            }
+            .listRowBackground(TSTheme.surface)
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(TSTheme.canvas.ignoresSafeArea())
+        .navigationTitle("云端极速通道")
+        .navigationBarTitleDisplayMode(.inline)
+        .onDisappear {
+            saveConfig()
+        }
+    }
+
+    private func saveConfig() {
+        CloudLLMSettingsStore.save(config)
+        onSaved()
+    }
+
+    private func runConnectionTest() {
+        isTesting = true
+        testStatusMessage = nil
+        let snapshot = config
+        Task {
+            do {
+                let result = try await cloudEngine.testConnection(config: snapshot)
+                await MainActor.run {
+                    isTesting = false
+                    testSucceeded = true
+                    testStatusMessage = "连接成功（耗时 \(result.latencyMs) ms）：\(result.reply)"
+                }
+            } catch {
+                await MainActor.run {
+                    isTesting = false
+                    testSucceeded = false
+                    testStatusMessage = error.localizedDescription
                 }
             }
         }
