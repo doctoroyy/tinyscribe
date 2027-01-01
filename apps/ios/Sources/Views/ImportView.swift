@@ -271,9 +271,19 @@ final class ImportSessionController {
             if destination.diarize && !record.segments.isEmpty {
                 statusText = "正在本机区分说话人…"
                 do {
-                    record.segments = try await speakerDiarizationForImport(samples: decoded.samples16k, segments: record.segments)
-                    mergeOrganization(into: &record)
-                    transcriptStore.save(record)
+                    let diarized = try await speakerDiarizationForImport(samples: decoded.samples16k, segments: record.segments)
+                    // 区分说话人期间记录可能已被删除，或被编辑 / 后台修正更新；只把说话人写进仍存在的最新记录。
+                    guard var latest = transcriptStore.records.first(where: { $0.id == record.id }) else {
+                        return record
+                    }
+                    for item in diarized {
+                        if let index = latest.segments.firstIndex(where: { $0.id == item.id }) {
+                            latest.segments[index].speakerID = item.speakerID
+                            latest.segments[index].speakerLabel = item.speakerLabel
+                        }
+                    }
+                    transcriptStore.saveIfPresent(latest)
+                    record = latest
                 } catch is CancellationError {
                     return record
                 } catch {
@@ -317,28 +327,23 @@ final class ImportSessionController {
                     customPrompt: customPrompt,
                     vocabulary: vocab
                 )
+                // 记录已删除或任务已取消时，不再写回后台修正结果。
+                guard !Task.isCancelled else { return }
+                guard let updated = TranscriptBackgroundWriteback.correctedRecord(
+                    original: record,
+                    latest: self.transcriptStore.records.first(where: { $0.id == id }),
+                    result: result
+                ) else { return }
                 self.entitlementManager.consumeCorrectionQuotaIfNeeded()
-                var updated = record
-                if let latest = self.transcriptStore.records.first(where: { $0.id == id }) {
-                    updated = latest
-                }
-                updated.applyCorrection(result)
-                self.transcriptStore.save(updated)
+                self.transcriptStore.saveIfPresent(updated)
             } catch is CancellationError {
                 // 跳过修正，原始转写已保存。
             } catch {
+                guard self.transcriptStore.records.contains(where: { $0.id == id }) else { return }
                 self.errorMessage = "原始转写已保存，但 AI 自动修正失败：\(error.localizedDescription)"
             }
         }
         correctionTasks[id] = task
-    }
-
-    private func mergeOrganization(into record: inout TranscriptRecord) {
-        if let latest = transcriptStore.records.first(where: { $0.id == record.id }) {
-            record.folderID = latest.folderID
-            record.tags = latest.tags
-            record.isPinned = latest.isPinned
-        }
     }
 
     private func speakerDiarizationForImport(samples: [Float], segments: [TranscriptSegment]) async throws -> [TranscriptSegment] {

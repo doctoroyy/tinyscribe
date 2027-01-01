@@ -460,17 +460,19 @@ final class RecordingSessionController {
                     customPrompt: custom,
                     vocabulary: vocab
                 )
+                // 记录已删除或任务已取消时，不再写回后台修正结果。
+                guard !Task.isCancelled else { return }
+                guard let updated = TranscriptBackgroundWriteback.correctedRecord(
+                    original: record,
+                    latest: self.transcriptStore.records.first(where: { $0.id == id }),
+                    result: result
+                ) else { return }
                 self.entitlementManager.consumeCorrectionQuotaIfNeeded()
-                var updated = record
-                // 修正期间用户可能已在详情页改了归档、标签、置顶或说话人，保留最新值。
-                if let latest = self.transcriptStore.records.first(where: { $0.id == id }) {
-                    updated = latest
-                }
-                updated.applyCorrection(result)
-                self.transcriptStore.save(updated)
+                self.transcriptStore.saveIfPresent(updated)
             } catch is CancellationError {
                 // 用户跳过修正；原始记录已保存。
             } catch {
+                guard self.transcriptStore.records.contains(where: { $0.id == id }) else { return }
                 self.errorMessage = "原始转写已保存，但 AI 自动修正失败：\(error.localizedDescription)"
             }
         }

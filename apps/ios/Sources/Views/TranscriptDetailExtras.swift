@@ -151,7 +151,7 @@ private struct TranscriptOrganizationEditor: View {
                         addTags()
                         record.folderID = transcriptStore.folder(id: folderID)?.id
                         record.tags = TranscriptOrganization.normalizeTags(tags)
-                        transcriptStore.save(record)
+                        transcriptStore.saveIfPresent(record)
                         transcriptStore.organizationError = nil
                         dismiss()
                     }

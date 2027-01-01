@@ -192,6 +192,15 @@ public final class TranscriptStore {
         searchIndex[updated.id] = Self.searchHaystack(for: updated)
     }
 
+    /// 仅当记录仍存在时保存，返回是否写入。
+    /// 后台修正、摘要、说话人区分等异步任务完成后应使用此方法，避免把用户已删除的记录重新写回列表和磁盘。
+    @discardableResult
+    public func saveIfPresent(_ record: TranscriptRecord) -> Bool {
+        guard records.contains(where: { $0.id == record.id }) else { return false }
+        save(record)
+        return true
+    }
+
     public func delete(_ record: TranscriptRecord) {
         let fileURL = transcriptsDirectory.appendingPathComponent("\(record.id.uuidString).json")
         let audioURL = record.audioFileName.map { recordingsDirectory.appendingPathComponent($0) }
@@ -201,6 +210,8 @@ public final class TranscriptStore {
     }
 
     public func togglePin(_ record: TranscriptRecord) {
+        // 记录已删除时不写回。
+        guard records.contains(where: { $0.id == record.id }) else { return }
         var copy = record
         copy.isPinned.toggle()
         save(copy)

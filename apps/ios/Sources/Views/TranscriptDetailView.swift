@@ -29,6 +29,8 @@ struct TranscriptDetailView: View {
     @State private var selectedMode: CorrectionMode
     @State private var selectedCustomPromptID: UUID?
     @State private var correctionTask: Task<Void, Never>?
+    /// 本页已删除该记录后，不再允许任何保存把它写回。
+    @State private var isDeleted = false
     @State private var summaryTask: Task<Void, Never>?
     @State private var correctionError: String?
     @State private var showNeedModelAlert = false
@@ -170,7 +172,9 @@ struct TranscriptDetailView: View {
                 Button {
                     if isEditing {
                         record.updatedAt = Date()
-                        transcriptStore.save(record)
+                        if !isDeleted {
+                            transcriptStore.saveIfPresent(record)
+                        }
                     }
                     isEditing.toggle()
                 } label: {
@@ -293,7 +297,7 @@ struct TranscriptDetailView: View {
                 },
                 onClearSpeakers: {
                     record.clearSpeakers()
-                    transcriptStore.save(record)
+                    transcriptStore.saveIfPresent(record)
                 },
                 onRenameSpeaker: { id, currentName in
                     showAISheet = false
@@ -375,6 +379,7 @@ struct TranscriptDetailView: View {
             Button("删除记录", role: .destructive) {
                 playback.stop()
                 transcriptStore.delete(record)
+                isDeleted = true
                 dismiss()
             }
             Button("取消", role: .cancel) {}
@@ -386,7 +391,7 @@ struct TranscriptDetailView: View {
             Button("取消", role: .cancel) { renamingSpeakerID = nil }
             Button("保存") {
                 if let id = renamingSpeakerID, record.renameSpeaker(id: id, to: renamingSpeakerName) {
-                    transcriptStore.save(record)
+                    transcriptStore.saveIfPresent(record)
                 }
                 renamingSpeakerID = nil
             }
@@ -657,7 +662,7 @@ struct TranscriptDetailView: View {
             record.completedActionItems.insert(item)
         }
         record.updatedAt = Date()
-        transcriptStore.save(record)
+        transcriptStore.saveIfPresent(record)
     }
 
     private func summaryFootnote(modelName: String) -> String {
@@ -844,9 +849,16 @@ struct TranscriptDetailView: View {
                     customPrompt: custom,
                     vocabulary: vocab
                 )
+                try Task.checkCancellation()
+                guard var latest = transcriptStore.records.first(where: { $0.id == record.id }) else { return }
                 entitlementManager.consumeCorrectionQuotaIfNeeded()
-                record.applyCorrection(result)
-                transcriptStore.save(record)
+                latest.applyCorrection(result)
+                guard transcriptStore.saveIfPresent(latest) else { return }
+                if isEditing {
+                    record.applyCorrection(result)
+                } else {
+                    record = transcriptStore.records.first(where: { $0.id == record.id }) ?? latest
+                }
                 showingCorrectedBody = true
             } catch is CancellationError {
                 return
@@ -865,14 +877,32 @@ struct TranscriptDetailView: View {
             do {
                 let result = try await SpeakerDiarizer.diarize(url: url, segments: segments)
                 try Task.checkCancellation()
+                guard var latest = transcriptStore.records.first(where: { $0.id == record.id }) else {
+                    isDiarizing = false
+                    return
+                }
+                // 说话人写进 store 中的最新记录，避免覆盖区分期间写入的修正、摘要或编辑。
                 for item in result {
-                    if let index = record.segments.firstIndex(where: { $0.id == item.id }) {
-                        record.segments[index].speakerID = item.speakerID
-                        record.segments[index].speakerLabel = item.speakerLabel
+                    if let index = latest.segments.firstIndex(where: { $0.id == item.id }) {
+                        latest.segments[index].speakerID = item.speakerID
+                        latest.segments[index].speakerLabel = item.speakerLabel
                     }
                 }
-                record.updatedAt = Date()
-                transcriptStore.save(record)
+                latest.updatedAt = Date()
+                guard transcriptStore.saveIfPresent(latest) else {
+                    isDiarizing = false
+                    return
+                }
+                if isEditing {
+                    for item in result {
+                        if let index = record.segments.firstIndex(where: { $0.id == item.id }) {
+                            record.segments[index].speakerID = item.speakerID
+                            record.segments[index].speakerLabel = item.speakerLabel
+                        }
+                    }
+                } else {
+                    record = transcriptStore.records.first(where: { $0.id == record.id }) ?? latest
+                }
                 isDiarizing = false
                 showingCorrectedBody = false
             } catch is CancellationError {
@@ -906,9 +936,16 @@ struct TranscriptDetailView: View {
                     model: llm,
                     modelURL: llmURL
                 )
+                try Task.checkCancellation()
+                guard var latest = transcriptStore.records.first(where: { $0.id == record.id }) else { return }
                 entitlementManager.consumeCorrectionQuotaIfNeeded()
-                record.applySummary(result)
-                transcriptStore.save(record)
+                latest.applySummary(result)
+                guard transcriptStore.saveIfPresent(latest) else { return }
+                if isEditing {
+                    record.applySummary(result)
+                } else {
+                    record = transcriptStore.records.first(where: { $0.id == record.id }) ?? latest
+                }
                 isSummaryExpanded = true
             } catch is CancellationError {
                 return
@@ -1312,7 +1349,7 @@ private struct DetailOrganizationSheet: View {
                         record.folderID = transcriptStore.folder(id: folderID)?.id
                         record.tags = TranscriptOrganization.normalizeTags(tags)
                         record.updatedAt = Date()
-                        transcriptStore.save(record)
+                        transcriptStore.saveIfPresent(record)
                         transcriptStore.organizationError = nil
                         dismiss()
                     }
