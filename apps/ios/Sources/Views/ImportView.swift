@@ -223,48 +223,67 @@ final class ImportSessionController {
                 }
             }
 
-            guard let spec = modelManager.modelSpec(supporting: targetLang), modelManager.hasVAD else {
-                errorMessage = "未找到 \(ModelCatalog.languageLabel(for: targetLang)) 的离线语言模型。"
-                return nil
-            }
+            let hotwords = modelManager.hotwordsList(incorporating: vocabularyStore, isPro: entitlementManager.isPro)
+            let audioForASR = FileManager.default.fileExists(atPath: savedURL.path) ? savedURL : sourceURL
+            statusText = AppleSpeechTranscriberService.isEnabledAndSupported ? "正在本机高精度转录…" : "正在端侧离线转录…"
 
-            let paraURL = (modelManager.autoParagraphEnabled && modelManager.hasPara) ? modelManager.paraURL : nil
-            try await engine.loadModel(
-                asrURL: modelManager.modelURL(for: spec),
-                vadURL: modelManager.vadURL,
-                paraURL: paraURL
-            )
-
-            let wantsCorrection = modelManager.autoCorrectionEnabled && modelManager.activeLLMModel != nil
-            let canCorrect = wantsCorrection && entitlementManager.hasAccess(to: .unlimitedCorrections)
-            if wantsCorrection && !canCorrect {
-                errorMessage = "转录已保存。今日免费本地 AI 修正次数（\(entitlementManager.quotaTracker.dailyLimit) 次）已用完，升级 Pro 可无限次修正。"
-            }
-
-            statusText = "正在端侧离线转录…"
-            let bias = modelManager.contextBias(incorporating: vocabularyStore, isPro: entitlementManager.isPro)
-            let words = try await engine.transcribeFile(
-                pcm16k: decoded.samples16k,
-                language: targetLang,
-                beam: UInt32(modelManager.beamWidth),
-                context: bias
-            ) { [weak self] fraction, pos in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.progress = progressBase + progressSpan * (0.15 + 0.8 * fraction)
-                    self.decodedPosition = pos
+            let transcription = try await AudioFileImporter.transcribeAudioFile(
+                url: audioForASR,
+                languageCode: targetLang,
+                hotwords: hotwords
+            ) { [weak self] in
+                guard let self else {
+                    throw CancellationError()
                 }
+                guard let spec = self.modelManager.modelSpec(supporting: targetLang), self.modelManager.hasVAD else {
+                    throw NSError(
+                        domain: "TinyScribe.Import",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "未找到 \(ModelCatalog.languageLabel(for: targetLang)) 的离线语言模型。"]
+                    )
+                }
+                let paraURL = (self.modelManager.autoParagraphEnabled && self.modelManager.hasPara) ? self.modelManager.paraURL : nil
+                try await self.engine.loadModel(
+                    asrURL: self.modelManager.modelURL(for: spec),
+                    vadURL: self.modelManager.vadURL,
+                    paraURL: paraURL
+                )
+                self.statusText = "正在端侧离线转录…"
+                let bias = self.modelManager.contextBias(incorporating: self.vocabularyStore, isPro: self.entitlementManager.isPro)
+                let fallbackWords = try await self.engine.transcribeFile(
+                    pcm16k: decoded.samples16k,
+                    language: targetLang,
+                    beam: UInt32(self.modelManager.beamWidth),
+                    context: bias
+                ) { [weak self] fraction, pos in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.progress = progressBase + progressSpan * (0.15 + 0.8 * fraction)
+                        self.decodedPosition = pos
+                    }
+                }
+                return (words: fallbackWords, durationSeconds: decoded.durationSeconds)
             }
+            self.progress = progressBase + progressSpan * 0.95
 
             let baseTitle = sourceURL.deletingPathExtension().lastPathComponent
             var record = TranscriptRecord(
                 title: baseTitle.isEmpty ? "导入录音" : baseTitle,
-                duration: decoded.durationSeconds,
+                duration: max(transcription.durationSeconds, decoded.durationSeconds),
                 languageCode: targetLang,
                 sourceType: .importedFile,
                 audioFileName: FileManager.default.fileExists(atPath: savedURL.path) ? savedName : nil,
-                words: words
+                words: transcription.words,
+                asrEngine: transcription.asrEngine
             )
+            if record.fullText.isEmpty && !transcription.fullText.isEmpty {
+                record.applyRefinedASR(
+                    words: transcription.words,
+                    segments: transcription.segments,
+                    fullText: transcription.fullText,
+                    asrEngine: transcription.asrEngine
+                )
+            }
             destination.apply(to: &record, existingFolders: transcriptStore.folders)
             transcriptStore.save(record)
 
@@ -292,11 +311,27 @@ final class ImportSessionController {
             }
 
             // 自动 AI 修正放到后台：转录完成即视为导入完成，记录立即出现在列表 / 详情。
-            if canCorrect,
+            let isHighAccuracy = AppleSpeechTranscriberService.isHighAccuracyEngine(asrEngine: record.asrEngine)
+            let shouldAutoCorrect = TranscriptCorrectionService.shouldAutoCorrectAfterRecording(isHighAccuracyASR: isHighAccuracy)
+            let resolvedLLM: (LLMModelSpec, URL)? = {
+                if let llm = modelManager.activeLLMModel, let llmURL = modelManager.activeLLMModelURL {
+                    return (llm, llmURL)
+                }
+                if CloudLLMSettingsStore.load().isReady || AppleFoundationModelsEngine.isAvailable,
+                   let placeholder = LLMModelCatalog.allModels.first {
+                    return (placeholder, modelManager.llmModelURL(for: placeholder))
+                }
+                return nil
+            }()
+            if shouldAutoCorrect,
+               modelManager.autoCorrectionEnabled,
                !record.fullText.isEmpty,
-               let llm = modelManager.activeLLMModel,
-               let llmURL = modelManager.activeLLMModelURL {
-                startBackgroundCorrection(record: record, model: llm, modelURL: llmURL)
+               let (llm, llmURL) = resolvedLLM {
+                if entitlementManager.hasAccess(to: .unlimitedCorrections) {
+                    startBackgroundCorrection(record: record, model: llm, modelURL: llmURL)
+                } else {
+                    errorMessage = "转录已保存。今日免费本地 AI 修正次数（\(entitlementManager.quotaTracker.dailyLimit) 次）已用完，升级 Pro 可无限次修正。"
+                }
             }
 
             return record

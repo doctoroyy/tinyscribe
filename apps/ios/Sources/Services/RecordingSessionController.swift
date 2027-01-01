@@ -477,10 +477,27 @@ final class RecordingSessionController {
         lease: BackgroundTaskLease,
         leaseHandedOff: inout Bool
     ) {
-        guard modelManager.autoCorrectionEnabled,
-              !text.isEmpty,
-              let llm = modelManager.activeLLMModel,
-              let llmURL = modelManager.activeLLMModelURL else {
+        let isHighAccuracy = AppleSpeechTranscriberService.isHighAccuracyEngine(asrEngine: record.asrEngine)
+        guard TranscriptCorrectionService.shouldAutoCorrectAfterRecording(isHighAccuracyASR: isHighAccuracy) else {
+            return
+        }
+        guard modelManager.autoCorrectionEnabled, !text.isEmpty else {
+            return
+        }
+        let resolvedModel: LLMModelSpec?
+        let resolvedURL: URL?
+        if let llm = modelManager.activeLLMModel, let llmURL = modelManager.activeLLMModelURL {
+            resolvedModel = llm
+            resolvedURL = llmURL
+        } else if CloudLLMSettingsStore.load().isReady || AppleFoundationModelsEngine.isAvailable,
+                  let placeholder = LLMModelCatalog.allModels.first {
+            resolvedModel = placeholder
+            resolvedURL = modelManager.llmModelURL(for: placeholder)
+        } else {
+            resolvedModel = nil
+            resolvedURL = nil
+        }
+        guard let llm = resolvedModel, let llmURL = resolvedURL else {
             return
         }
         if entitlementManager.hasAccess(to: .unlimitedCorrections) {
@@ -537,6 +554,12 @@ final class RecordingSessionController {
                     return
                 }
                 self.transcriptStore.saveIfPresent(updated)
+                self.scheduleAutoCorrectionIfNeeded(
+                    record: updated,
+                    text: updated.fullText,
+                    lease: lease,
+                    leaseHandedOff: &forwardedLeaseToCorrection
+                )
             } catch is CancellationError {
                 return
             } catch {
