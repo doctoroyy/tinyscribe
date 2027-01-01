@@ -159,7 +159,8 @@ struct LibraryView: View {
                         vocabularyStore: vocabularyStore,
                         promptStore: promptStore,
                         entitlementManager: entitlementManager,
-                        openModelsTab: openSettings
+                        openModelsTab: openSettings,
+                        recordingSession: recordingSession
                     )
                 } else {
                     Text("这条记录已被删除")

@@ -92,6 +92,7 @@ struct MainTabView: View {
             openImportSheet: { presentImportSheet(autoOpenPicker: false) },
             openSettings: { presentSettings() }
         )
+        .environment(recordingSession)
         .tint(TSTheme.accent)
         .fullScreenCover(isPresented: stageBinding) {
             RecordView(
