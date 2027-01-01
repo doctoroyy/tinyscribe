@@ -24,14 +24,16 @@ struct PaywallView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: 20) {
                     headerSection
 
                     if let highlightFeature {
                         highlightNotice(highlightFeature)
                     }
 
-                    benefitsSection
+                    comparisonCard
+
+                    benefitsCard
 
                     pricingSection
 
@@ -44,14 +46,16 @@ struct PaywallView: View {
                     privacyFooter
                 }
                 .padding(.horizontal, 20)
-                .padding(.vertical, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 28)
             }
-            .background(TSTheme.surface.ignoresSafeArea())
+            .background(TSTheme.canvas.ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("关闭") { dismiss() }
                         .fontWeight(.medium)
+                        .foregroundStyle(TSTheme.inkPrimary)
                 }
             }
             .task {
@@ -74,12 +78,23 @@ struct PaywallView: View {
 
     private var headerSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("解锁声记 Pro")
-                .font(.system(size: 28, weight: .bold))
-                .foregroundStyle(TSTheme.inkPrimary)
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(TSTheme.record)
+                    .frame(width: 8, height: 8)
+                Text("声记 PRO")
+                    .font(.caption.weight(.semibold))
+                    .tracking(1.2)
+                    .foregroundStyle(TSTheme.record)
+            }
 
-            Text("全部在你的 iPhone 本地运行，永不上传云端")
-                .font(.system(size: 15))
+            Text("把每一段声音，变成可直接发出的好文字")
+                .font(.system(size: 26, weight: .bold))
+                .foregroundStyle(TSTheme.inkPrimary)
+                .lineSpacing(3)
+
+            Text("全部在你的 iPhone 本地离线完成，录音与文字永不离开设备。")
+                .font(.system(size: 14))
                 .foregroundStyle(TSTheme.inkSecondary)
                 .lineSpacing(3)
         }
@@ -87,59 +102,106 @@ struct PaywallView: View {
     }
 
     private func highlightNotice(_ feature: ProFeature) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             Image(systemName: "lock.open")
                 .font(.footnote.weight(.semibold))
-                .foregroundStyle(TSTheme.aiIndigo)
-            Text("升级 Pro 即可使用「\(feature.titleZH)」")
+                .foregroundStyle(TSTheme.record)
+            Text("解锁 Pro 即可使用「\(feature.titleZH)」")
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(TSTheme.inkPrimary)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(TSTheme.aiIndigo.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(TSTheme.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
-    // MARK: - Benefits
+    // MARK: - Free vs Pro Comparison Card
 
-    private var benefitsSection: some View {
+    private var comparisonCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("免费版与 Pro 对比")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(TSTheme.inkPrimary)
+                Spacer()
+                Text("免费")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(TSTheme.inkSecondary)
+                    .frame(width: 56, alignment: .center)
+                Text("Pro")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(TSTheme.record)
+                    .frame(width: 56, alignment: .center)
+            }
+
+            Divider().overlay(TSTheme.separator)
+
+            comparisonRow("离线录音与多语种转写", free: "永久无限", pro: "永久无限")
+            comparisonRow("本地 AI 整理与摘要", free: "每日 3 次", pro: "无限次")
+            comparisonRow("常用人名与自定义词库", free: "—", pro: "支持")
+            comparisonRow("微信/纪要/待办等模板", free: "基础", pro: "自定义")
+            comparisonRow("PDF / Word / 字幕导出", free: "—", pro: "全部格式")
+            comparisonRow("多文件批量导入与共享", free: "—", pro: "支持")
+        }
+        .tsPaperCard(cornerRadius: TSTheme.radiusMedium, padding: 16)
+    }
+
+    private func comparisonRow(_ title: String, free: String, pro: String) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.footnote)
+                .foregroundStyle(TSTheme.inkPrimary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Text(free)
+                .font(.caption)
+                .foregroundStyle(TSTheme.inkSecondary)
+                .frame(width: 56, alignment: .center)
+
+            Text(pro)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(TSTheme.record)
+                .frame(width: 56, alignment: .center)
+        }
+        .padding(.vertical, 2)
+    }
+
+    // MARK: - Core Benefits Card
+
+    private var benefitsCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             benefitRow(
                 icon: "sparkles",
-                title: "无限次本地 AI 修正与摘要",
-                subtitle: "免费版每日 3 次；Pro 不限次数且支持所有离线大模型"
+                title: "无限次本地 AI 整理与摘要",
+                subtitle: "自动去口癖、改错别字、提炼摘要与待办，无需联网"
             )
             benefitRow(
                 icon: "character.book.closed",
-                title: "自定义词库与专有名词替换",
-                subtitle: "人名、产品名与行业术语一次录入，转写与润色自动生效"
-            )
-            benefitRow(
-                icon: "wand.and.stars",
-                title: "自定义 AI 修正提示词",
-                subtitle: "按会议纪要、采访整理或周报模板一键成稿"
+                title: "自定义词库与常用人名",
+                subtitle: "人名、产品名与行业术语一次录入，转写与整理自动准确"
             )
             benefitRow(
                 icon: "doc.richtext",
-                title: "专业格式导出",
-                subtitle: "支持 SRT 字幕、JSON 时间轴、PDF 中文排版与 Word DOCX"
+                title: "专业多格式导出",
+                subtitle: "一键导出 PDF 中文排版、Word DOCX、SRT 字幕与时间轴"
             )
             benefitRow(
                 icon: "square.stack.3d.up",
-                title: "多文件批量导入与家人共享",
-                subtitle: "一次导入多条音视频，支持 Apple 家人共享"
+                title: "批量导入与 Apple 家人共享",
+                subtitle: "一次导入多条音视频文件，买断一次全家共享"
             )
         }
+        .tsPaperCard(cornerRadius: TSTheme.radiusMedium, padding: 16)
     }
 
     private func benefitRow(icon: String, title: String, subtitle: String) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: icon)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(TSTheme.aiIndigo)
-                .frame(width: 24, height: 24)
-                .padding(.top, 1)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(TSTheme.record)
+                .frame(width: 28, height: 28)
+                .background(TSTheme.accentSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -161,14 +223,14 @@ struct PaywallView: View {
                 choice: .lifetime,
                 title: "终身买断",
                 subtitle: "一次付费 · 永久有效 · 无需订阅",
-                badge: "推荐",
+                badge: "最划算",
                 product: entitlementManager.lifetimeProduct
             )
 
             planRow(
                 choice: .annual,
                 title: "按年订阅",
-                subtitle: "每年自动续费 · 随时在系统设置中取消",
+                subtitle: "每年自动续费 · 随时可在系统设置取消",
                 badge: nil,
                 product: entitlementManager.annualProduct
             )
@@ -191,7 +253,7 @@ struct PaywallView: View {
             HStack(spacing: 12) {
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 20))
-                    .foregroundStyle(isSelected ? TSTheme.inkPrimary : TSTheme.inkTertiary)
+                    .foregroundStyle(isSelected ? TSTheme.record : TSTheme.inkTertiary)
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -201,10 +263,10 @@ struct PaywallView: View {
                         if let badge {
                             Text(badge)
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(TSTheme.aiIndigo)
-                                .padding(.horizontal, 6)
+                                .foregroundStyle(TSTheme.record)
+                                .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
-                                .background(TSTheme.aiIndigo.opacity(0.10), in: Capsule())
+                                .background(TSTheme.accentSoft, in: Capsule())
                         }
                     }
                     Text(subtitle)
@@ -228,14 +290,12 @@ struct PaywallView: View {
                 }
             }
             .padding(16)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(isSelected ? TSTheme.canvas : TSTheme.surface)
-            )
+            .background(TSTheme.surface, in: RoundedRectangle(cornerRadius: TSTheme.radiusMedium, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(isSelected ? TSTheme.inkPrimary : TSTheme.border, lineWidth: isSelected ? 1.5 : 0.8)
+                RoundedRectangle(cornerRadius: TSTheme.radiusMedium, style: .continuous)
+                    .strokeBorder(isSelected ? TSTheme.record : TSTheme.cardBorder, lineWidth: isSelected ? 1.5 : 0.7)
             )
+            .shadow(color: TSTheme.paperShadowColor, radius: isSelected ? 8 : 4, x: 0, y: 2)
         }
         .buttonStyle(.plain)
     }
@@ -243,17 +303,17 @@ struct PaywallView: View {
     // MARK: - Actions
 
     private var actionSection: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             if entitlementManager.isPro {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.seal.fill")
                     Text("你已解锁声记 Pro")
                 }
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(TSTheme.aiIndigo)
+                .foregroundStyle(TSTheme.record)
                 .frame(maxWidth: .infinity)
-                .frame(height: 50)
-                .background(TSTheme.aiIndigo.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .frame(height: 52)
+                .background(TSTheme.accentSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             } else {
                 Button {
                     TSHaptics.impact(.medium)
@@ -262,15 +322,15 @@ struct PaywallView: View {
                     HStack(spacing: 8) {
                         if entitlementManager.isPurchasing || isLoadingStore {
                             ProgressView()
-                                .tint(TSTheme.surface)
+                                .tint(.white)
                         }
                         Text(primaryButtonTitle)
                             .font(.system(size: 16, weight: .semibold))
                     }
-                    .foregroundStyle(TSTheme.surface)
+                    .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 50)
-                    .background(TSTheme.inkPrimary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .frame(height: 52)
+                    .background(TSTheme.record, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .disabled(entitlementManager.isPurchasing || isLoadingStore)
@@ -287,7 +347,7 @@ struct PaywallView: View {
             .font(.subheadline)
             .foregroundStyle(TSTheme.inkSecondary)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 4)
+            .padding(.vertical, 6)
         }
     }
 
@@ -309,7 +369,7 @@ struct PaywallView: View {
             let ok = await entitlementManager.purchase(product)
             if ok { dismiss() }
         } else {
-            entitlementManager.lastErrorMessage = "当前构建尚未从 App Store 获取到正式内购商品。如果是内测版本，可在下方开启「内测体验开关：临时解锁 Pro」完整体验全部功能。"
+            entitlementManager.lastErrorMessage = "当前构建尚未从 App Store 获取到正式内购商品。如果是内测版本，可在下方开启「内测体验：临时解锁 Pro」完整体验全部功能。"
         }
     }
 
@@ -318,7 +378,7 @@ struct PaywallView: View {
     private var internalTestingSection: some View {
         Toggle(isOn: $entitlementManager.internalTestingProOverride) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("内测体验开关：临时解锁 Pro")
+                Text("内测体验：临时解锁 Pro")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(TSTheme.inkPrimary)
                 Text("仅在 StoreKit 未返回正式商品的内测包中显示")
@@ -326,17 +386,12 @@ struct PaywallView: View {
                     .foregroundStyle(TSTheme.inkSecondary)
             }
         }
-        .tint(TSTheme.aiIndigo)
-        .padding(14)
-        .background(TSTheme.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(TSTheme.border, lineWidth: 0.7)
-        )
+        .tint(TSTheme.record)
+        .tsPaperCard(cornerRadius: TSTheme.radiusSmall, padding: 14)
     }
 
     private var privacyFooter: some View {
-        Text("基础语音识别永久免费。所有录音、转写与本地 AI 修正均在你的设备上离线完成。")
+        Text("基础离线录音与语音转写永久免费。所有处理均在你的 iPhone 本地完成。")
             .font(.caption)
             .foregroundStyle(TSTheme.inkTertiary)
             .multilineTextAlignment(.center)
